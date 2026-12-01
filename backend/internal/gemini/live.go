@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -14,14 +13,7 @@ import (
 	"time"
 )
 
-const defaultTextModel = "gemini-4-hydrogen"
-
-var fallbackTextModels = []string{
-	"gemini-3.8-flash",
-	"gemini-3.5-flash",
-	"gemini-3.1-flash-lite",
-	"gemini-flash-lite-latest",
-}
+const defaultTextModel = "gemini-3.1-flash-lite"
 
 // LiveClient is a scaffold for Gemini Live (BidiGenerateContent) proxying.
 // Full duplex WS to Google is wired in a follow-up; this package exposes a
@@ -50,27 +42,12 @@ type TextReply struct {
 	Emotion string `json:"emotion,omitempty"`
 }
 
-type apiError struct {
-	Status  int
-	Message string
-}
-
-func (e *apiError) Error() string {
-	return fmt.Sprintf("gemini API (%d): %s", e.Status, e.Message)
-}
-
-func (c *LiveClient) textModels() []string {
-	primary := strings.TrimSpace(c.Model)
-	if primary == "" || strings.Contains(primary, "native-audio") {
-		primary = defaultTextModel
+func (c *LiveClient) textModel() string {
+	m := strings.TrimSpace(c.Model)
+	if m == "" || strings.Contains(m, "native-audio") {
+		return defaultTextModel
 	}
-	models := []string{primary}
-	for _, m := range fallbackTextModels {
-		if m != primary {
-			models = append(models, m)
-		}
-	}
-	return models
+	return m
 }
 
 // AskText is a non-Live fallback for CMS Chat/Test using the Generative Language REST API.
@@ -78,22 +55,7 @@ func (c *LiveClient) AskText(ctx context.Context, prompt string) (TextReply, err
 	if !c.Enabled() {
 		return TextReply{}, fmt.Errorf("GEMINI_API_KEY not configured")
 	}
-
-	var lastErr error
-	for _, model := range c.textModels() {
-		reply, err := c.callGenerateContent(ctx, model, prompt)
-		if err == nil {
-			return reply, nil
-		}
-		lastErr = err
-		var ae *apiError
-		if errors.As(err, &ae) && (ae.Status == http.StatusServiceUnavailable || ae.Status == http.StatusTooManyRequests || ae.Status == http.StatusNotFound) {
-			log.Printf("gemini: model=%s unavailable (%d), trying fallback", model, ae.Status)
-			continue
-		}
-		return TextReply{}, err
-	}
-	return TextReply{}, lastErr
+	return c.callGenerateContent(ctx, c.textModel(), prompt)
 }
 
 func (c *LiveClient) callGenerateContent(ctx context.Context, model, prompt string) (TextReply, error) {
@@ -153,7 +115,7 @@ func (c *LiveClient) callGenerateContent(ctx context.Context, model, prompt stri
 		if json.Unmarshal(raw, &errResp) == nil && errResp.Error.Message != "" {
 			msg = errResp.Error.Message
 		}
-		return TextReply{}, &apiError{Status: resp.StatusCode, Message: msg}
+		return TextReply{}, fmt.Errorf("gemini API (%d): %s", resp.StatusCode, msg)
 	}
 
 	var genResp struct {
