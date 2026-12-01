@@ -1,5 +1,5 @@
-# Replace nemo.example.com with your domain before VPS deploy.
-nemo.example.com {
+# Listen on :80 inside container (exposed on host port 8484 for cloudflared / LAN).
+:80 {
 	encode gzip
 
 	handle /healthz {
