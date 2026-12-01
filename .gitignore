@@ -1,0 +1,43 @@
+# env & secrets
+.env
+.env.local
+.env.*.local
+*.pem
+
+# data
+data/
+*.db
+*.db-journal
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Go
+backend/bin/
+backend/dist/
+backend/coverage.out
+backend/vendor/
+
+# Node / Next
+web/node_modules/
+web/.next/
+web/out/
+web/.turbo/
+web/coverage/
+npm-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Firmware / ESP-IDF
+firmware/build/
+firmware/sdkconfig
+firmware/sdkconfig.old
+firmware/dependencies.lock
+firmware/managed_components/
+
+# Docker
+*.log

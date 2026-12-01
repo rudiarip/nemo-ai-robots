@@ -1,0 +1,206 @@
+package db
+
+import (
+        "encoding/json"
+        "fmt"
+        "os"
+        "path/filepath"
+        "sync"
+        "time"
+)
+
+// File-backed store on the data volume (lightweight; no CGO / no heavy sqlite deps).
+// Path typically /data/nemo.json in Docker.
+
+type Store struct {
+        path string
+        mu   sync.Mutex
+        data persist
+}
+
+type persist struct {
+        Devices  []Device            `json:"devices"`
+        Sessions map[string]int64    `json:"sessions"` // token -> expires unix
+        Settings map[string]string   `json:"settings"`
+}
+
+type Device struct {
+        ID        string     `json:"id"`
+        Name      string     `json:"name"`
+        Token     string     `json:"token"`
+        Online    bool       `json:"online"`
+        LastSeen  *time.Time `json:"last_seen,omitempty"`
+        CreatedAt time.Time  `json:"created_at"`
+}
+
+func Open(path string) (*Store, error) {
+        // accept *.db from env examples but store json alongside
+        if filepath.Ext(path) == ".db" {
+                path = path[:len(path)-3] + ".json"
+        }
+        if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+                return nil, err
+        }
+        s := &Store{
+                path: path,
+                data: persist{
+                        Devices:  []Device{},
+                        Sessions: map[string]int64{},
+                        Settings: map[string]string{},
+                },
+        }
+        if _, err := os.Stat(path); err == nil {
+                b, err := os.ReadFile(path)
+                if err != nil {
+                        return nil, err
+                }
+                if len(b) > 0 {
+                        if err := json.Unmarshal(b, &s.data); err != nil {
+                                return nil, err
+                        }
+                }
+        }
+        if s.data.Sessions == nil {
+                s.data.Sessions = map[string]int64{}
+        }
+        if s.data.Settings == nil {
+                s.data.Settings = map[string]string{}
+        }
+        if s.data.Devices == nil {
+                s.data.Devices = []Device{}
+        }
+        return s, s.flush()
+}
+
+func (s *Store) Close() error {
+        s.mu.Lock()
+        defer s.mu.Unlock()
+        return s.flushLocked()
+}
+
+func (s *Store) flush() error {
+        s.mu.Lock()
+        defer s.mu.Unlock()
+        return s.flushLocked()
+}
+
+func (s *Store) flushLocked() error {
+        b, err := json.MarshalIndent(s.data, "", "  ")
+        if err != nil {
+                return err
+        }
+        tmp := s.path + ".tmp"
+        if err := os.WriteFile(tmp, b, 0o644); err != nil {
+                return err
+        }
+        return os.Rename(tmp, s.path)
+}
+
+func (s *Store) CreateDeviceWithID(id, name, token string) (Device, error) {
+        s.mu.Lock()
+        defer s.mu.Unlock()
+        d := Device{ID: id, Name: name, Token: token, CreatedAt: time.Now().UTC()}
+        s.data.Devices = append(s.data.Devices, d)
+        return d, s.flushLocked()
+}
+
+func (s *Store) ListDevices(online map[string]bool) ([]Device, error) {
+        s.mu.Lock()
+        defer s.mu.Unlock()
+        out := make([]Device, len(s.data.Devices))
+        copy(out, s.data.Devices)
+        for i := range out {
+                if online != nil {
+                        out[i].Online = online[out[i].ID]
+                }
+        }
+        return out, nil
+}
+
+func (s *Store) DeleteDevice(id string) error {
+        s.mu.Lock()
+        defer s.mu.Unlock()
+        filtered := s.data.Devices[:0]
+        found := false
+        for _, d := range s.data.Devices {
+                if d.ID == id {
+                        found = true
+                        continue
+                }
+                filtered = append(filtered, d)
+        }
+        if !found {
+                return fmt.Errorf("not found")
+        }
+        s.data.Devices = filtered
+        return s.flushLocked()
+}
+
+func (s *Store) FindDeviceByToken(token string) (Device, error) {
+        s.mu.Lock()
+        defer s.mu.Unlock()
+        for _, d := range s.data.Devices {
+                if d.Token == token {
+                        return d, nil
+                }
+        }
+        return Device{}, fmt.Errorf("not found")
+}
+
+func (s *Store) TouchDevice(id string) error {
+        s.mu.Lock()
+        defer s.mu.Unlock()
+        now := time.Now().UTC()
+        for i := range s.data.Devices {
+                if s.data.Devices[i].ID == id {
+                        s.data.Devices[i].LastSeen = &now
+                        return s.flushLocked()
+                }
+        }
+        return fmt.Errorf("not found")
+}
+
+func (s *Store) CreateSession(token string, ttl time.Duration) error {
+        s.mu.Lock()
+        defer s.mu.Unlock()
+        s.data.Sessions[token] = time.Now().UTC().Add(ttl).Unix()
+        return s.flushLocked()
+}
+
+func (s *Store) ValidSession(token string) bool {
+        s.mu.Lock()
+        defer s.mu.Unlock()
+        exp, ok := s.data.Sessions[token]
+        if !ok {
+                return false
+        }
+        if time.Now().UTC().Unix() >= exp {
+                delete(s.data.Sessions, token)
+                _ = s.flushLocked()
+                return false
+        }
+        return true
+}
+
+func (s *Store) DeleteSession(token string) error {
+        s.mu.Lock()
+        defer s.mu.Unlock()
+        delete(s.data.Sessions, token)
+        return s.flushLocked()
+}
+
+func (s *Store) SetSetting(key, value string) error {
+        s.mu.Lock()
+        defer s.mu.Unlock()
+        s.data.Settings[key] = value
+        return s.flushLocked()
+}
+
+func (s *Store) GetSetting(key, def string) string {
+        s.mu.Lock()
+        defer s.mu.Unlock()
+        if v, ok := s.data.Settings[key]; ok {
+                return v
+        }
+        return def
+}

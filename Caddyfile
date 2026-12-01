@@ -1,0 +1,20 @@
+# Replace nemo.example.com with your domain before VPS deploy.
+nemo.example.com {
+	encode gzip
+
+	handle /healthz {
+		reverse_proxy api:8080
+	}
+
+	handle /api/* {
+		reverse_proxy api:8080
+	}
+
+	handle /ws/* {
+		reverse_proxy api:8080
+	}
+
+	handle {
+		reverse_proxy web:3000
+	}
+}
