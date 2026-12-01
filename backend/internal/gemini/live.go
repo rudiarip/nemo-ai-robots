@@ -1,62 +1,162 @@
 package gemini
 
 import (
-        "context"
-        "fmt"
-        "log"
-        "sync"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
 )
+
+const defaultTextModel = "gemini-2.5-flash"
 
 // LiveClient is a scaffold for Gemini Live (BidiGenerateContent) proxying.
 // Full duplex WS to Google is wired in a follow-up; this package exposes a
 // stable interface the device hub and chat test can call now.
 type LiveClient struct {
-        APIKey string
-        Model  string
-        mu     sync.Mutex
+	APIKey string
+	Model  string
+	HTTP   *http.Client
+	mu     sync.Mutex
 }
 
 func New(apiKey, model string) *LiveClient {
-        return &LiveClient{APIKey: apiKey, Model: model}
+	return &LiveClient{
+		APIKey: apiKey,
+		Model:  model,
+		HTTP:   &http.Client{Timeout: 25 * time.Second},
+	}
 }
 
 func (c *LiveClient) Enabled() bool {
-        return c != nil && c.APIKey != ""
+	return c != nil && c.APIKey != ""
 }
 
 type TextReply struct {
-        Text    string `json:"text"`
-        Emotion string `json:"emotion,omitempty"`
+	Text    string `json:"text"`
+	Emotion string `json:"emotion,omitempty"`
 }
 
-// AskText is a simple non-Live fallback for CMS Chat/Test using the Generative Language REST API.
+func (c *LiveClient) textModel() string {
+	m := strings.TrimSpace(c.Model)
+	if m == "" || strings.Contains(m, "native-audio") {
+		return defaultTextModel
+	}
+	return m
+}
+
+// AskText is a non-Live fallback for CMS Chat/Test using the Generative Language REST API.
 func (c *LiveClient) AskText(ctx context.Context, prompt string) (TextReply, error) {
-        if !c.Enabled() {
-                return TextReply{}, fmt.Errorf("GEMINI_API_KEY not configured")
-        }
-        // Scaffold: echo-style stub when Live WS not yet connected.
-        // Replace with real generateContent / Live session in next iteration.
-        log.Printf("gemini: AskText stub model=%s prompt_len=%d", c.Model, len(prompt))
-        _ = ctx
-        emotion := "happy"
-        return TextReply{
-                Text:    "Nemo siap. Gemini Live proxy scaffold aktif — hubungkan audio WS untuk percakapan penuh. Kamu bilang: " + prompt,
-                Emotion: emotion,
-        }, nil
+	if !c.Enabled() {
+		return TextReply{}, fmt.Errorf("GEMINI_API_KEY not configured")
+	}
+
+	model := c.textModel()
+	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent", model)
+
+	payload := map[string]any{
+		"systemInstruction": map[string]any{
+			"parts": []map[string]string{
+				{"text": "You are Nemo, a friendly and helpful desk companion robot. Reply concisely in the user's language."},
+			},
+		},
+		"contents": []map[string]any{
+			{
+				"role": "user",
+				"parts": []map[string]string{
+					{"text": prompt},
+				},
+			},
+		},
+	}
+
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return TextReply{}, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return TextReply{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-goog-api-key", c.APIKey)
+
+	client := c.HTTP
+	if client == nil {
+		client = &http.Client{Timeout: 25 * time.Second}
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return TextReply{}, fmt.Errorf("gemini request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return TextReply{}, fmt.Errorf("read gemini response: %w", err)
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var errResp struct {
+			Error struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(raw, &errResp) == nil && errResp.Error.Message != "" {
+			return TextReply{}, fmt.Errorf("gemini API (%d): %s", resp.StatusCode, errResp.Error.Message)
+		}
+		return TextReply{}, fmt.Errorf("gemini API (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+
+	var genResp struct {
+		Candidates []struct {
+			Content struct {
+				Parts []struct {
+					Text string `json:"text"`
+				} `json:"parts"`
+			} `json:"content"`
+		} `json:"candidates"`
+	}
+	if err := json.Unmarshal(raw, &genResp); err != nil {
+		return TextReply{}, fmt.Errorf("decode gemini response: %w", err)
+	}
+
+	var out strings.Builder
+	if len(genResp.Candidates) > 0 {
+		for _, p := range genResp.Candidates[0].Content.Parts {
+			out.WriteString(p.Text)
+		}
+	}
+	replyText := strings.TrimSpace(out.String())
+	if replyText == "" {
+		return TextReply{}, fmt.Errorf("gemini returned an empty reply")
+	}
+
+	return TextReply{
+		Text:    replyText,
+		Emotion: "happy",
+	}, nil
 }
 
 // Session represents an active Live voice session (placeholder).
 type Session struct {
-        ID string
+	ID string
 }
 
 func (c *LiveClient) StartSession(ctx context.Context, deviceID string) (*Session, error) {
-        if !c.Enabled() {
-                return nil, fmt.Errorf("GEMINI_API_KEY not configured")
-        }
-        c.mu.Lock()
-        defer c.mu.Unlock()
-        log.Printf("gemini: StartSession stub device=%s model=%s", deviceID, c.Model)
-        _ = ctx
-        return &Session{ID: deviceID}, nil
+	if !c.Enabled() {
+		return nil, fmt.Errorf("GEMINI_API_KEY not configured")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	log.Printf("gemini: StartSession stub device=%s model=%s", deviceID, c.Model)
+	_ = ctx
+	return &Session{ID: deviceID}, nil
 }
