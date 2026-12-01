@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-const defaultTextModel = "gemini-2.5-flash"
+const defaultTextModel = "gemini-3.8-flash"
 
 // LiveClient is a scaffold for Gemini Live (BidiGenerateContent) proxying.
 // Full duplex WS to Google is wired in a follow-up; this package exposes a
