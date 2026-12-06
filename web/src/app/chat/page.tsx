@@ -41,7 +41,10 @@ export default function ChatPage() {
   return (
     <main>
       <h1>Chat / Test</h1>
-      <p className="sub">Uji backend & Gemini scaffold sebelum hardware siap.</p>
+      <p className="sub">
+        Chat ke Gemini. Kalau device online, emosi balasan ikut ke OLED. Contoh: &quot;kelihatan sedih
+        dong&quot; / &quot;jadi marah&quot; / &quot;tidur aja&quot;.
+      </p>
 
       <div className="stack" style={{ marginBottom: 14 }}>
         {msgs.map((m, i) => (

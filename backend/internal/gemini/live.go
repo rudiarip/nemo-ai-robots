@@ -61,10 +61,15 @@ func (c *LiveClient) AskText(ctx context.Context, prompt string) (TextReply, err
 func (c *LiveClient) callGenerateContent(ctx context.Context, model, prompt string) (TextReply, error) {
 	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent", model)
 
+	sys := "You are Nemo, a friendly desk companion robot. Reply concisely in the user's language. " +
+		"Always respond with ONLY a single JSON object (no markdown): " +
+		`{"text":"<reply>","emotion":"<one of: happy,sad,surprised,sleepy,angry,love,suspicious,dizzy>"}. ` +
+		"Pick emotion that matches the reply mood. If the user asks to change face/emotion, set that emotion and confirm briefly in text."
+
 	payload := map[string]any{
 		"systemInstruction": map[string]any{
 			"parts": []map[string]string{
-				{"text": "You are Nemo, a friendly and helpful desk companion robot. Reply concisely in the user's language."},
+				{"text": sys},
 			},
 		},
 		"contents": []map[string]any{
@@ -74,6 +79,9 @@ func (c *LiveClient) callGenerateContent(ctx context.Context, model, prompt stri
 					{"text": prompt},
 				},
 			},
+		},
+		"generationConfig": map[string]any{
+			"responseMimeType": "application/json",
 		},
 	}
 
@@ -142,10 +150,33 @@ func (c *LiveClient) callGenerateContent(ctx context.Context, model, prompt stri
 		return TextReply{}, fmt.Errorf("gemini returned an empty reply")
 	}
 
+	// Prefer structured JSON {text, emotion}; fall back to plain text + happy.
+	var parsed struct {
+		Text    string `json:"text"`
+		Emotion string `json:"emotion"`
+	}
+	emotion := "happy"
+	text := replyText
+	if json.Unmarshal([]byte(replyText), &parsed) == nil && strings.TrimSpace(parsed.Text) != "" {
+		text = strings.TrimSpace(parsed.Text)
+		if e := normalizeEmotion(parsed.Emotion); e != "" {
+			emotion = e
+		}
+	}
+
 	return TextReply{
-		Text:    replyText,
-		Emotion: "happy",
+		Text:    text,
+		Emotion: emotion,
 	}, nil
+}
+
+func normalizeEmotion(e string) string {
+	switch strings.ToLower(strings.TrimSpace(e)) {
+	case "happy", "sad", "surprised", "sleepy", "angry", "love", "suspicious", "dizzy":
+		return strings.ToLower(strings.TrimSpace(e))
+	default:
+		return ""
+	}
 }
 
 // Session represents an active Live voice session (placeholder).

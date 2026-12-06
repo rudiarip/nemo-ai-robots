@@ -285,6 +285,20 @@ func (s *Server) handleChatTest(w http.ResponseWriter, r *http.Request) {
                 writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
                 return
         }
+
+        // Push emotion to every online device so Chat can drive the OLED face.
+        if reply.Emotion != "" {
+                for id, online := range s.Hub.OnlineMap() {
+                        if !online {
+                                continue
+                        }
+                        _ = s.Hub.SendJSON(id, map[string]string{
+                                "type":    "set_emotion",
+                                "emotion": reply.Emotion,
+                        })
+                }
+        }
+
         writeJSON(w, http.StatusOK, reply)
 }
 
