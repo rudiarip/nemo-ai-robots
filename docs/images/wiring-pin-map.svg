@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="720" viewBox="0 0 1200 720">
+  <rect width="1200" height="720" fill="#f7f8fa"/>
+  <text x="600" y="42" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="28" font-weight="700" fill="#111">Nemo — Pin map board asli (ESP32-S3 Mini)</text>
+  <text x="600" y="72" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="14" fill="#555">Sumber kebenaran = silk header + firmware/main/pins.h</text>
+
+  <!-- Board body -->
+  <rect x="420" y="110" width="360" height="500" rx="18" fill="#1a1a1a" stroke="#333" stroke-width="2"/>
+  <rect x="560" y="118" width="80" height="28" rx="6" fill="#c0c4c8"/>
+  <text x="600" y="138" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="12" fill="#222">USB-C</text>
+  <rect x="470" y="160" width="50" height="22" rx="4" fill="#2b2b2b" stroke="#666"/>
+  <text x="495" y="176" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="10" fill="#ddd">BOOT</text>
+  <rect x="680" y="160" width="50" height="22" rx="4" fill="#2b2b2b" stroke="#666"/>
+  <text x="705" y="176" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="10" fill="#ddd">RESET</text>
+  <rect x="540" y="220" width="120" height="120" rx="8" fill="#0f0f0f" stroke="#444" transform="rotate(45 600 280)"/>
+  <text x="600" y="285" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="13" fill="#9ad" font-weight="700">ESP32-S3</text>
+  <rect x="455" y="520" width="70" height="40" rx="6" fill="#5a2a2a" stroke="#a66"/>
+  <text x="490" y="545" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="10" fill="#fcc">ANT</text>
+
+  <!-- Left pins -->
+  <g font-family="Consolas, monospace" font-size="14" fill="#eee">
+    <g id="leftpins">
+      <!-- y positions 200..560 -->
+      <circle cx="420" cy="200" r="6" fill="#888"/><text x="400" y="205" text-anchor="end">48</text>
+      <circle cx="420" cy="236" r="6" fill="#888"/><text x="400" y="241" text-anchor="end">TX</text>
+      <circle cx="420" cy="272" r="6" fill="#888"/><text x="400" y="277" text-anchor="end">RX</text>
+      <circle cx="420" cy="308" r="6" fill="#888"/><text x="400" y="313" text-anchor="end">1</text>
+      <circle cx="420" cy="344" r="6" fill="#888"/><text x="400" y="349" text-anchor="end">2</text>
+      <circle cx="420" cy="380" r="6" fill="#888"/><text x="400" y="385" text-anchor="end">3</text>
+      <circle cx="420" cy="416" r="8" fill="#22c55e"/><text x="400" y="421" text-anchor="end" fill="#16a34a" font-weight="700">4</text>
+      <circle cx="420" cy="452" r="8" fill="#22c55e"/><text x="400" y="457" text-anchor="end" fill="#16a34a" font-weight="700">5</text>
+      <circle cx="420" cy="488" r="8" fill="#22c55e"/><text x="400" y="493" text-anchor="end" fill="#16a34a" font-weight="700">6</text>
+      <circle cx="420" cy="524" r="6" fill="#888"/><text x="400" y="529" text-anchor="end">7</text>
+    </g>
+  </g>
+
+  <!-- Right pins -->
+  <g font-family="Consolas, monospace" font-size="14" fill="#eee">
+    <circle cx="780" cy="200" r="6" fill="#f59e0b"/><text x="800" y="205" fill="#b45309">BAT</text>
+    <circle cx="780" cy="236" r="8" fill="#ef4444"/><text x="800" y="241" fill="#dc2626" font-weight="700">5V</text>
+    <circle cx="780" cy="272" r="8" fill="#111"/><text x="800" y="277" fill="#111" font-weight="700">GND</text>
+    <circle cx="780" cy="308" r="8" fill="#ef4444"/><text x="800" y="313" fill="#dc2626" font-weight="700">3V3</text>
+    <circle cx="780" cy="344" r="8" fill="#a855f7"/><text x="800" y="349" fill="#7e22ce" font-weight="700">13</text>
+    <circle cx="780" cy="380" r="8" fill="#f97316"/><text x="800" y="385" fill="#c2410c" font-weight="700">12</text>
+    <circle cx="780" cy="416" r="8" fill="#f97316"/><text x="800" y="421" fill="#c2410c" font-weight="700">11</text>
+    <circle cx="780" cy="452" r="8" fill="#f97316"/><text x="800" y="457" fill="#c2410c" font-weight="700">10</text>
+    <circle cx="780" cy="488" r="8" fill="#3b82f6"/><text x="800" y="493" fill="#1d4ed8" font-weight="700">9</text>
+    <circle cx="780" cy="524" r="8" fill="#3b82f6"/><text x="800" y="529" fill="#1d4ed8" font-weight="700">8</text>
+  </g>
+
+  <!-- Left modules: mic -->
+  <rect x="40" y="380" width="220" height="160" rx="12" fill="#fff" stroke="#22c55e" stroke-width="2"/>
+  <text x="150" y="410" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="700" fill="#15803d">INMP441 (mic)</text>
+  <text x="60" y="440" font-family="Consolas, monospace" font-size="13" fill="#333">WS  → GPIO 4</text>
+  <text x="60" y="465" font-family="Consolas, monospace" font-size="13" fill="#333">SCK → GPIO 5</text>
+  <text x="60" y="490" font-family="Consolas, monospace" font-size="13" fill="#333">SD  → GPIO 6</text>
+  <text x="60" y="515" font-family="Consolas, monospace" font-size="13" fill="#333">VDD → 3V3 | GND → GND</text>
+  <line x1="260" y1="430" x2="412" y2="416" stroke="#22c55e" stroke-width="3"/>
+  <line x1="260" y1="455" x2="412" y2="452" stroke="#22c55e" stroke-width="3"/>
+  <line x1="260" y1="480" x2="412" y2="488" stroke="#22c55e" stroke-width="3"/>
+
+  <!-- Right modules -->
+  <rect x="920" y="120" width="240" height="130" rx="12" fill="#fff" stroke="#3b82f6" stroke-width="2"/>
+  <text x="1040" y="150" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="700" fill="#1d4ed8">OLED + MPU6050</text>
+  <text x="940" y="180" font-family="Consolas, monospace" font-size="13" fill="#333">SDA → GPIO 8</text>
+  <text x="940" y="205" font-family="Consolas, monospace" font-size="13" fill="#333">SCL → GPIO 9</text>
+  <text x="940" y="230" font-family="Consolas, monospace" font-size="13" fill="#333">VCC → 3V3 | GND → GND</text>
+  <line x1="920" y1="190" x2="788" y2="524" stroke="#3b82f6" stroke-width="3"/>
+  <line x1="920" y1="205" x2="788" y2="488" stroke="#3b82f6" stroke-width="3"/>
+
+  <rect x="920" y="280" width="240" height="150" rx="12" fill="#fff" stroke="#f97316" stroke-width="2"/>
+  <text x="1040" y="310" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="700" fill="#c2410c">MAX98357 + speaker</text>
+  <text x="940" y="340" font-family="Consolas, monospace" font-size="13" fill="#333">BCLK → GPIO 10</text>
+  <text x="940" y="365" font-family="Consolas, monospace" font-size="13" fill="#333">LRC  → GPIO 11</text>
+  <text x="940" y="390" font-family="Consolas, monospace" font-size="13" fill="#333">DIN  → GPIO 12</text>
+  <text x="940" y="415" font-family="Consolas, monospace" font-size="13" fill="#333">VIN → 5V (bukan 3V3)</text>
+  <line x1="920" y1="345" x2="788" y2="452" stroke="#f97316" stroke-width="3"/>
+  <line x1="920" y1="365" x2="788" y2="416" stroke="#f97316" stroke-width="3"/>
+  <line x1="920" y1="385" x2="788" y2="380" stroke="#f97316" stroke-width="3"/>
+
+  <rect x="920" y="460" width="240" height="100" rx="12" fill="#fff" stroke="#a855f7" stroke-width="2"/>
+  <text x="1040" y="490" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="700" fill="#7e22ce">TTP223 touch</text>
+  <text x="940" y="520" font-family="Consolas, monospace" font-size="13" fill="#333">OUT → GPIO 13</text>
+  <text x="940" y="545" font-family="Consolas, monospace" font-size="13" fill="#333">VCC → 3V3 | GND → GND</text>
+  <line x1="920" y1="515" x2="788" y2="344" stroke="#a855f7" stroke-width="3"/>
+
+  <!-- Phase note -->
+  <rect x="40" y="120" width="280" height="120" rx="12" fill="#fff" stroke="#94a3b8" stroke-width="2"/>
+  <text x="180" y="150" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700" fill="#334155">Tahap A (sekarang)</text>
+  <text x="60" y="180" font-family="Segoe UI, Arial, sans-serif" font-size="13" fill="#334155">USB-C power saja</text>
+  <text x="60" y="205" font-family="Segoe UI, Arial, sans-serif" font-size="13" fill="#334155">Pasang: OLED + INMP441</text>
+  <text x="60" y="230" font-family="Segoe UI, Arial, sans-serif" font-size="13" fill="#334155">Baterai / TC4056 = tahap D</text>
+
+  <text x="600" y="650" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="13" fill="#666">GPIO 15/16/17/18 TIDAK ada di header board ini — amp=10/11/12, touch=13</text>
+  <text x="600" y="680" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="12" fill="#888">hijau=mic · biru=I2C · oranye=amp · ungu=touch · merah=power</text>
+</svg>

@@ -11,7 +11,7 @@
 Buka **ESP-IDF PowerShell** / CMD environment, lalu:
 
 ```bat
-cd D:\IOT\nemo-ai-robots\firmware
+cd E:\Python\nemo-ai-robots\firmware
 idf.py set-target esp32s3
 idf.py build
 idf.py -p COMx flash monitor
@@ -21,17 +21,19 @@ Ganti `COMx` dengan port yang muncul di Device Manager (mis. `COM5`).
 
 Keluar monitor: `Ctrl+]`.
 
-## Apa yang di-flash (scaffold tahap ini)
+## Apa yang di-flash (FULL)
 
-Binary bring-up di `firmware/`:
+Binary production di `firmware/`:
 
-- Pin map (`main/pins.h`)
-- OLED stub (emosi + jam placeholder)
-- MPU stub (shake → dizzy)
-- Touch stub
-- Wi-Fi + NVS config
-- WebSocket client stub ke backend
-- I2S pin/driver skeleton (audio streaming penuh menyusul)
+- Pin map board asli (`main/pins.h`)
+- OLED SSD1306 nyata (wajah 8 emosi + jam SNTP)
+- MPU6050 shake → `dizzy` (aman jika belum dipasang)
+- TTP223: tap singkat = cycle emosi; tahan lama = voice session
+- Wi-Fi + SNTP + NVS
+- WebSocket: auth, heartbeat, `set_emotion`, PCM duplex
+- I2S mic 16 kHz + amp 24 kHz (aman jika amp/mic belum lengkap)
+
+Konfigurasi: edit `firmware/main/nemo_config.h` (Wi-Fi, `SERVER_URL`, `DEVICE_TOKEN`).
 
 ## Provision Wi-Fi & token
 

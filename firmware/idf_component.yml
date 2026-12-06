@@ -1,0 +1,4 @@
+## Project-level deps (IDF 6.x: cJSON is no longer built-in "json")
+dependencies:
+  espressif/cjson: "^1.7.19"
+  espressif/esp_websocket_client: "^1.4.0"

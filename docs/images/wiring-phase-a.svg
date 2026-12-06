@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="720" viewBox="0 0 1200 720">
+  <rect width="1200" height="720" fill="#f7f8fa"/>
+  <text x="600" y="40" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="28" font-weight="700" fill="#111">Nemo Phase A — USB only (pin pasti)</text>
+  <text x="600" y="68" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="14" fill="#555">Ikuti angka GPIO di kartu / silk board asli — bukan gambar AI lama</text>
+
+  <!-- Board -->
+  <rect x="420" y="100" width="360" height="480" rx="18" fill="#1a1a1a"/>
+  <rect x="560" y="108" width="80" height="26" rx="6" fill="#c0c4c8"/>
+  <text x="600" y="126" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="12" fill="#222">USB-C</text>
+  <text x="600" y="170" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="14" fill="#9ad" font-weight="700">ESP32-S3 Mini</text>
+  <text x="600" y="195" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="12" fill="#aaa">power = USB saja</text>
+
+  <!-- Left silk -->
+  <g font-family="Consolas, monospace" font-size="15">
+    <text x="405" y="230" text-anchor="end" fill="#888">48</text><circle cx="420" cy="225" r="5" fill="#666"/>
+    <text x="405" y="262" text-anchor="end" fill="#888">TX</text><circle cx="420" cy="257" r="5" fill="#666"/>
+    <text x="405" y="294" text-anchor="end" fill="#888">RX</text><circle cx="420" cy="289" r="5" fill="#666"/>
+    <text x="405" y="326" text-anchor="end" fill="#888">1</text><circle cx="420" cy="321" r="5" fill="#666"/>
+    <text x="405" y="358" text-anchor="end" fill="#888">2</text><circle cx="420" cy="353" r="5" fill="#666"/>
+    <text x="405" y="390" text-anchor="end" fill="#888">3</text><circle cx="420" cy="385" r="5" fill="#666"/>
+    <text x="405" y="422" text-anchor="end" fill="#16a34a" font-weight="700">4</text><circle cx="420" cy="417" r="7" fill="#22c55e"/>
+    <text x="405" y="454" text-anchor="end" fill="#16a34a" font-weight="700">5</text><circle cx="420" cy="449" r="7" fill="#22c55e"/>
+    <text x="405" y="486" text-anchor="end" fill="#16a34a" font-weight="700">6</text><circle cx="420" cy="481" r="7" fill="#22c55e"/>
+    <text x="405" y="518" text-anchor="end" fill="#888">7</text><circle cx="420" cy="513" r="5" fill="#666"/>
+  </g>
+
+  <!-- Right silk -->
+  <g font-family="Consolas, monospace" font-size="15">
+    <circle cx="780" cy="225" r="5" fill="#f59e0b"/><text x="795" y="230" fill="#b45309">BAT</text>
+    <circle cx="780" cy="257" r="5" fill="#ef4444"/><text x="795" y="262" fill="#888">5V</text>
+    <circle cx="780" cy="289" r="7" fill="#111"/><text x="795" y="294" fill="#111" font-weight="700">GND</text>
+    <circle cx="780" cy="321" r="7" fill="#ef4444"/><text x="795" y="326" fill="#dc2626" font-weight="700">3V3</text>
+    <circle cx="780" cy="353" r="5" fill="#666"/><text x="795" y="358" fill="#888">13</text>
+    <circle cx="780" cy="385" r="5" fill="#666"/><text x="795" y="390" fill="#888">12</text>
+    <circle cx="780" cy="417" r="5" fill="#666"/><text x="795" y="422" fill="#888">11</text>
+    <circle cx="780" cy="449" r="5" fill="#666"/><text x="795" y="454" fill="#888">10</text>
+    <circle cx="780" cy="481" r="7" fill="#3b82f6"/><text x="795" y="486" fill="#1d4ed8" font-weight="700">9</text>
+    <circle cx="780" cy="513" r="7" fill="#3b82f6"/><text x="795" y="518" fill="#1d4ed8" font-weight="700">8</text>
+  </g>
+
+  <!-- Mic card -->
+  <rect x="40" y="250" width="250" height="250" rx="14" fill="#fff" stroke="#22c55e" stroke-width="3"/>
+  <text x="165" y="290" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="18" font-weight="700" fill="#15803d">INMP441</text>
+  <text x="60" y="330" font-family="Consolas, monospace" font-size="16" fill="#111">WS  → GPIO 4</text>
+  <text x="60" y="365" font-family="Consolas, monospace" font-size="16" fill="#111">SCK → GPIO 5</text>
+  <text x="60" y="400" font-family="Consolas, monospace" font-size="16" fill="#111">SD  → GPIO 6</text>
+  <text x="60" y="435" font-family="Consolas, monospace" font-size="16" fill="#111">VDD → 3V3</text>
+  <text x="60" y="470" font-family="Consolas, monospace" font-size="16" fill="#111">GND → GND</text>
+  <text x="60" y="495" font-family="Consolas, monospace" font-size="14" fill="#555">L/R → GND</text>
+  <line x1="290" y1="325" x2="413" y2="417" stroke="#22c55e" stroke-width="3"/>
+  <line x1="290" y1="360" x2="413" y2="449" stroke="#22c55e" stroke-width="3"/>
+  <line x1="290" y1="395" x2="413" y2="481" stroke="#22c55e" stroke-width="3"/>
+
+  <!-- OLED card -->
+  <rect x="910" y="250" width="250" height="220" rx="14" fill="#fff" stroke="#3b82f6" stroke-width="3"/>
+  <text x="1035" y="290" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="18" font-weight="700" fill="#1d4ed8">OLED 0.96"</text>
+  <text x="930" y="330" font-family="Consolas, monospace" font-size="16" fill="#111">SDA → GPIO 8</text>
+  <text x="930" y="365" font-family="Consolas, monospace" font-size="16" fill="#111">SCL → GPIO 9</text>
+  <text x="930" y="400" font-family="Consolas, monospace" font-size="16" fill="#111">VCC → 3V3</text>
+  <text x="930" y="435" font-family="Consolas, monospace" font-size="16" fill="#111">GND → GND</text>
+  <line x1="910" y1="325" x2="787" y2="513" stroke="#3b82f6" stroke-width="3"/>
+  <line x1="910" y1="360" x2="787" y2="481" stroke="#3b82f6" stroke-width="3"/>
+  <line x1="910" y1="395" x2="787" y2="321" stroke="#ef4444" stroke-width="3"/>
+  <line x1="910" y1="430" x2="787" y2="289" stroke="#111" stroke-width="3"/>
+
+  <rect x="40" y="100" width="320" height="110" rx="12" fill="#fff7ed" stroke="#f59e0b" stroke-width="2"/>
+  <text x="200" y="135" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700" fill="#9a3412">Silk board asli (USB di atas)</text>
+  <text x="55" y="165" font-family="Consolas, monospace" font-size="13" fill="#7c2d12">Kiri: 48 TX RX 1 2 3 4 5 6 7</text>
+  <text x="55" y="190" font-family="Consolas, monospace" font-size="13" fill="#7c2d12">Kanan: BAT 5V GND 3V3 13 12 11 10 9 8</text>
+
+  <text x="600" y="640" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="700" fill="#111">Phase A pakai: 4, 5, 6, 8, 9, 3V3, GND</text>
+  <text x="600" y="675" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="13" fill="#666">Belum: amp 10/11/12 · touch 13 · baterai (BAT)</text>
+</svg>

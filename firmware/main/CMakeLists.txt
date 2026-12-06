@@ -1,5 +1,24 @@
 idf_component_register(
-    SRCS "main.c" "oled_stub.c" "mpu_stub.c" "touch_stub.c" "ws_client_stub.c"
+    SRCS
+        "main.c"
+        "board_i2c.c"
+        "oled.c"
+        "mpu.c"
+        "touch.c"
+        "audio_i2s.c"
+        "ws_client.c"
+        "status_led.c"
     INCLUDE_DIRS "."
-    REQUIRES nvs_flash esp_wifi esp_event esp_netif freertos driver esp_timer
+    REQUIRES
+        nvs_flash
+        esp_wifi
+        esp_event
+        esp_netif
+        freertos
+        esp_timer
+        lwip
+        esp-tls
+        esp_driver_gpio
+        esp_driver_i2c
+        esp_driver_i2s
 )

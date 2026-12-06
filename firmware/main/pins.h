@@ -1,7 +1,9 @@
 #pragma once
 
-/* Default pin map for ESP32-S3 Mini — adjust per board silkscreen. */
-/* No IR blaster in this stage. */
+/* Pin map for THIS ESP32-S3 Mini board (header silk):
+ * Left  (USB→ant): 48, TX, RX, 1, 2, 3, 4, 5, 6, 7
+ * Right (USB→ant): BAT, 5V, GND, 3V3, 13, 12, 11, 10, 9, 8
+ * No IR blaster in this stage. GPIO 15/16/17/18 are NOT broken out. */
 
 #define PIN_I2C_SDA           8
 #define PIN_I2C_SCL           9
@@ -10,11 +12,11 @@
 #define PIN_I2S_MIC_SCK       5
 #define PIN_I2S_MIC_SD        6
 
-#define PIN_I2S_AMP_BCLK      15
-#define PIN_I2S_AMP_LRC       16
-#define PIN_I2S_AMP_DIN       17
+#define PIN_I2S_AMP_BCLK      10
+#define PIN_I2S_AMP_LRC       11
+#define PIN_I2S_AMP_DIN       12
 
-#define PIN_TOUCH             18
+#define PIN_TOUCH             13
 
 /* I2C addresses */
 #define OLED_I2C_ADDR         0x3C

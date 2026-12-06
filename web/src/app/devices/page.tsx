@@ -12,12 +12,15 @@ type Device = {
   last_seen?: string;
 };
 
+const EMOTIONS = ["happy", "sad", "surprised", "sleepy", "angry", "love", "suspicious", "dizzy"] as const;
+
 export default function DevicesPage() {
   const router = useRouter();
   const [devices, setDevices] = useState<Device[]>([]);
   const [name, setName] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [emotionById, setEmotionById] = useState<Record<string, string>>({});
 
   const load = useCallback(async () => {
     try {
@@ -101,14 +104,26 @@ export default function DevicesPage() {
               ID: {d.id}
             </p>
             <p className="mono">token: {d.token}</p>
-            <div className="row" style={{ marginTop: 12 }}>
+            <div className="row" style={{ marginTop: 12, gap: 8, flexWrap: "wrap" }}>
+              <select
+                value={emotionById[d.id] || "happy"}
+                onChange={(e) => setEmotionById((m) => ({ ...m, [d.id]: e.target.value }))}
+                disabled={!d.online}
+                aria-label="Pilih emotion"
+              >
+                {EMOTIONS.map((em) => (
+                  <option key={em} value={em}>
+                    {em}
+                  </option>
+                ))}
+              </select>
               <button
                 type="button"
                 className="secondary"
-                onClick={() => sendEmotion(d.id, "happy")}
+                onClick={() => sendEmotion(d.id, emotionById[d.id] || "happy")}
                 disabled={!d.online}
               >
-                Emotion happy
+                Set emotion
               </button>
               <button type="button" className="danger" onClick={() => removeDevice(d.id)}>
                 Hapus

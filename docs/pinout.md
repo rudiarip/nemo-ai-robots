@@ -1,17 +1,37 @@
-# Pinout (default)
+# Pinout (ESP32-S3 Mini — board foto)
 
-Target: **ESP32-S3 Mini**. Ubah di `firmware/main/pins.h` bila board berbeda.
+Target: board di `docs/images/esp32-s3-mini-board.jpg`.
+Ubah di `firmware/main/pins.h` bila silkscreen beda.
 
-| Signal | GPIO | Bus |
-|--------|------|-----|
-| OLED/MPU SDA | 8 | I2C |
-| OLED/MPU SCL | 9 | I2C |
-| INMP441 WS | 4 | I2S RX |
-| INMP441 SCK | 5 | I2S RX |
-| INMP441 SD | 6 | I2S RX |
-| MAX98357 BCLK | 15 | I2S TX |
-| MAX98357 LRC | 16 | I2S TX |
-| MAX98357 DIN | 17 | I2S TX |
-| TTP223 | 18 | GPIO in |
+## Header fisik (USB di atas)
+
+| Kiri (atas→bawah) | Kanan (atas→bawah) |
+|-------------------|--------------------|
+| 48 | BAT |
+| TX | 5V |
+| RX | GND |
+| 1 | 3V3 |
+| 2 | 13 |
+| 3 | 12 |
+| 4 | 11 |
+| 5 | 10 |
+| 6 | 9 |
+| 7 | 8 |
+
+## Wiring firmware
+
+| Signal | GPIO | Bus | Sisi board |
+|--------|------|-----|------------|
+| OLED/MPU SDA | 8 | I2C | kanan |
+| OLED/MPU SCL | 9 | I2C | kanan |
+| INMP441 WS | 4 | I2S RX | kiri |
+| INMP441 SCK | 5 | I2S RX | kiri |
+| INMP441 SD | 6 | I2S RX | kiri |
+| MAX98357 BCLK | 10 | I2S TX | kanan |
+| MAX98357 LRC | 11 | I2S TX | kanan |
+| MAX98357 DIN | 12 | I2S TX | kanan |
+| TTP223 | 13 | GPIO in | kanan |
+
+Power: USB-C (tahap A–C). Tahap D: baterai ke **BAT** / lewat TC4056 + switch → **5V**, common **GND**.
 
 Tidak ada pin IR pada tahap ini.

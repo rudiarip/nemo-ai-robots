@@ -1,0 +1,221 @@
+#include "ws_client.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "cJSON.h"
+#include "esp_crt_bundle.h"
+#include "esp_log.h"
+#include "esp_websocket_client.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "nemo_config.h"
+
+static const char *TAG = "ws";
+static esp_websocket_client_handle_t s_client;
+static bool s_authed;
+static bool s_session;
+static int64_t s_last_hb_ms;
+static ws_emotion_cb_t s_on_emotion;
+static ws_mode_cb_t s_on_mode;
+static ws_weather_cb_t s_on_weather;
+static ws_pcm_cb_t s_on_pcm;
+
+static int64_t now_ms(void)
+{
+    return (int64_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+}
+
+static void send_text(const char *json)
+{
+    if (!s_client || !esp_websocket_client_is_connected(s_client)) {
+        return;
+    }
+    esp_websocket_client_send_text(s_client, json, strlen(json), pdMS_TO_TICKS(2000));
+}
+
+static void handle_json(const char *text, int len)
+{
+    char *tmp = malloc((size_t)len + 1);
+    if (!tmp) {
+        return;
+    }
+    memcpy(tmp, text, (size_t)len);
+    tmp[len] = '\0';
+    cJSON *root = cJSON_Parse(tmp);
+    free(tmp);
+    if (!root) {
+        return;
+    }
+    const cJSON *type = cJSON_GetObjectItem(root, "type");
+    if (!cJSON_IsString(type)) {
+        cJSON_Delete(root);
+        return;
+    }
+
+    if (strcmp(type->valuestring, "auth_ok") == 0) {
+        s_authed = true;
+        ESP_LOGI(TAG, "auth_ok");
+    } else if (strcmp(type->valuestring, "auth_error") == 0) {
+        s_authed = false;
+        const cJSON *msg = cJSON_GetObjectItem(root, "message");
+        ESP_LOGE(TAG, "auth_error: %s", cJSON_IsString(msg) ? msg->valuestring : "?");
+    } else if (strcmp(type->valuestring, "heartbeat_ack") == 0) {
+        /* ok */
+    } else if (strcmp(type->valuestring, "set_emotion") == 0) {
+        const cJSON *e = cJSON_GetObjectItem(root, "emotion");
+        if (cJSON_IsString(e) && s_on_emotion) {
+            s_on_emotion(e->valuestring);
+        }
+    } else if (strcmp(type->valuestring, "set_display_mode") == 0) {
+        const cJSON *m = cJSON_GetObjectItem(root, "mode");
+        if (!m) {
+            m = cJSON_GetObjectItem(root, "display_mode");
+        }
+        if (cJSON_IsString(m) && s_on_mode) {
+            s_on_mode(m->valuestring);
+        }
+    } else if (strcmp(type->valuestring, "tool_result") == 0) {
+        const cJSON *line = cJSON_GetObjectItem(root, "summary");
+        if (!line) {
+            line = cJSON_GetObjectItem(root, "text");
+        }
+        if (cJSON_IsString(line) && s_on_weather) {
+            s_on_weather(line->valuestring);
+        }
+    } else if (strcmp(type->valuestring, "session_start_ack") == 0) {
+        s_session = true;
+        ESP_LOGI(TAG, "session_start_ack");
+    } else if (strcmp(type->valuestring, "session_end_ack") == 0) {
+        s_session = false;
+        ESP_LOGI(TAG, "session_end_ack");
+    } else if (strcmp(type->valuestring, "error") == 0) {
+        const cJSON *msg = cJSON_GetObjectItem(root, "message");
+        ESP_LOGW(TAG, "server error: %s", cJSON_IsString(msg) ? msg->valuestring : "?");
+    }
+
+    cJSON_Delete(root);
+}
+
+static void ws_event(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data)
+{
+    (void)handler_args;
+    (void)base;
+    esp_websocket_event_data_t *data = (esp_websocket_event_data_t *)event_data;
+
+    switch (event_id) {
+    case WEBSOCKET_EVENT_CONNECTED:
+        ESP_LOGI(TAG, "connected — sending auth");
+        s_authed = false;
+        {
+            char buf[160];
+            snprintf(buf, sizeof(buf), "{\"type\":\"auth\",\"token\":\"%s\"}", NEMO_DEVICE_TOKEN);
+            send_text(buf);
+        }
+        s_last_hb_ms = now_ms();
+        break;
+    case WEBSOCKET_EVENT_DISCONNECTED:
+        ESP_LOGW(TAG, "disconnected");
+        s_authed = false;
+        s_session = false;
+        break;
+    case WEBSOCKET_EVENT_DATA:
+        if (data->op_code == 0x1 && data->data_ptr && data->data_len > 0) {
+            handle_json(data->data_ptr, data->data_len);
+        } else if (data->op_code == 0x2 && data->data_ptr && data->data_len > 0) {
+            if (s_on_pcm) {
+                s_on_pcm((const uint8_t *)data->data_ptr, data->data_len);
+            }
+        }
+        break;
+    case WEBSOCKET_EVENT_ERROR:
+        ESP_LOGW(TAG, "websocket error");
+        break;
+    default:
+        break;
+    }
+}
+
+void ws_client_set_callbacks(ws_emotion_cb_t on_emotion, ws_mode_cb_t on_mode,
+                            ws_weather_cb_t on_weather, ws_pcm_cb_t on_pcm)
+{
+    s_on_emotion = on_emotion;
+    s_on_mode = on_mode;
+    s_on_weather = on_weather;
+    s_on_pcm = on_pcm;
+}
+
+void ws_client_start(void)
+{
+    esp_websocket_client_config_t cfg = {
+        .uri = NEMO_SERVER_URL,
+        .reconnect_timeout_ms = 5000,
+        .network_timeout_ms = 15000,
+        .buffer_size = 8192,
+        .task_stack = 8192,
+        .crt_bundle_attach = esp_crt_bundle_attach, /* needed for wss:// */
+        .disable_auto_reconnect = false,
+    };
+    s_client = esp_websocket_client_init(&cfg);
+    if (!s_client) {
+        ESP_LOGE(TAG, "init failed");
+        return;
+    }
+    esp_websocket_register_events(s_client, WEBSOCKET_EVENT_ANY, ws_event, NULL);
+    esp_err_t err = esp_websocket_client_start(s_client);
+    ESP_LOGI(TAG, "start %s -> %s", NEMO_SERVER_URL, esp_err_to_name(err));
+}
+
+void ws_client_loop(void)
+{
+    if (!s_client || !esp_websocket_client_is_connected(s_client) || !s_authed) {
+        return;
+    }
+    int64_t t = now_ms();
+    if (t - s_last_hb_ms >= NEMO_HEARTBEAT_MS) {
+        send_text("{\"type\":\"heartbeat\"}");
+        s_last_hb_ms = t;
+    }
+}
+
+bool ws_client_online(void)
+{
+    return s_client && esp_websocket_client_is_connected(s_client) && s_authed;
+}
+
+bool ws_client_session_active(void)
+{
+    return s_session;
+}
+
+void ws_client_send_state(const char *emotion, const char *mode)
+{
+    char buf[192];
+    snprintf(buf, sizeof(buf),
+             "{\"type\":\"state\",\"emotion\":\"%s\",\"display_mode\":\"%s\"}",
+             emotion ? emotion : "happy", mode ? mode : "face");
+    send_text(buf);
+}
+
+void ws_client_session_start(void)
+{
+    send_text("{\"type\":\"session_start\"}");
+}
+
+void ws_client_session_end(void)
+{
+    send_text("{\"type\":\"session_end\"}");
+    s_session = false;
+}
+
+void ws_client_send_pcm(const uint8_t *data, int len)
+{
+    if (!s_client || !s_authed || !s_session || !data || len <= 0) {
+        return;
+    }
+    if (!esp_websocket_client_is_connected(s_client)) {
+        return;
+    }
+    esp_websocket_client_send_bin(s_client, (const char *)data, len, pdMS_TO_TICKS(500));
+}

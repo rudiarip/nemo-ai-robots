@@ -38,6 +38,11 @@ firmware/sdkconfig
 firmware/sdkconfig.old
 firmware/dependencies.lock
 firmware/managed_components/
+firmware/blink_test/build/
+firmware/main/nemo_config.h
+
 
 # Docker
 *.log
+firmware/blink_test/sdkconfig
+firmware/blink_test/sdkconfig.old
