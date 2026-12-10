@@ -52,6 +52,27 @@ type voiceSession struct {
 	// reply latency: time from the last loud mic frame to the first model audio of a turn
 	lastLoud     atomic.Int64 // unix nano of last mic frame with speech-level peak
 	replyPending atomic.Bool
+
+	// mic arrival jitter: largest gap between consecutive mic packets (ms, per log tick)
+	lastArr atomic.Int64 // unix nano of previous accepted packet
+	prevOK  atomic.Bool  // lastArr is valid (reset when Nemo speaks)
+	maxGap  atomic.Int64
+}
+
+// noteArrival tracks the gap between consecutive (unmuted) mic packets.
+func (v *voiceSession) noteArrival() {
+	now := time.Now().UnixNano()
+	if v.prevOK.Load() {
+		gap := (now - v.lastArr.Load()) / int64(time.Millisecond)
+		for {
+			cur := v.maxGap.Load()
+			if gap <= cur || v.maxGap.CompareAndSwap(cur, gap) {
+				break
+			}
+		}
+	}
+	v.lastArr.Store(now)
+	v.prevOK.Store(true)
 }
 
 // speechPeak is the PCM16 peak above which a mic frame counts as "user is talking".
@@ -107,8 +128,8 @@ func (v *voiceSession) logStats(ctx context.Context, deviceID string) {
 		if n > 0 {
 			rms = int64(math.Sqrt(float64(sumSq) / float64(n)))
 		}
-		log.Printf("voice %s: mic frames=%d bytes=%d peak=%d rms=%d muted=%d | gemini audio=%dB sent=%d frames",
-			deviceID, frames, bytes, peak, rms, muted, out, sent)
+		log.Printf("voice %s: mic frames=%d bytes=%d peak=%d rms=%d muted=%d gap_max=%dms | gemini audio=%dB sent=%d frames",
+			deviceID, frames, bytes, peak, rms, muted, v.maxGap.Swap(0), out, sent)
 	}
 }
 
@@ -369,6 +390,7 @@ func (h *Hub) forwardMic(d *deviceConn, pcm []byte) {
 		vs.micMuted_.Add(1)
 		return
 	}
+	vs.noteArrival()
 	vs.noteMic(pcm)
 	if err := vs.gs.SendAudio(pcm); err != nil {
 		log.Printf("device %s mic->gemini: %v", d.id, err)
@@ -400,6 +422,7 @@ func (h *Hub) startVoice(d *deviceConn) {
 		},
 		OnAudio: func(pcm []byte) {
 			vs.outBytes.Add(int64(len(pcm)))
+			vs.prevOK.Store(false) // mic pauses while Nemo speaks; not a network gap
 			if vs.replyPending.CompareAndSwap(true, false) {
 				if t := vs.lastLoud.Load(); t > 0 {
 					log.Printf("voice %s: reply latency %d ms (last speech -> first Nemo audio)",

@@ -177,9 +177,9 @@ static void update_clock_from_sntp(void)
 static void mic_stream_task(void *arg)
 {
     (void)arg;
-    /* Upload in 4 x 20 ms = 80 ms packets: 12 sends/s instead of 50 (much less airtime
-     * and TCP overhead on weak Wi-Fi; Gemini does not care about packet size). */
-    const int samples = ((NEMO_MIC_RATE_HZ * NEMO_PCM_CHUNK_MS) / 1000) * 4;
+    /* Upload in 2 x 20 ms = 40 ms packets: 25 sends/s (vs 50) keeps airtime and TCP
+     * overhead low on weak Wi-Fi while adding at most 40 ms of latency. */
+    const int samples = ((NEMO_MIC_RATE_HZ * NEMO_PCM_CHUNK_MS) / 1000) * 2;
     int16_t *buf = calloc((size_t)samples, sizeof(int16_t));
     if (!buf) {
         vTaskDelete(NULL);
@@ -187,6 +187,7 @@ static void mic_stream_task(void *arg)
     }
     /* Diagnostics: one serial line every 2 s while a voice session is active. */
     int read_ok = 0, read_empty = 0, send_ok = 0, send_fail = 0, peak = 0;
+    int max_send_ms = 0; /* slowest esp_websocket send: >100 ms means the network is the bottleneck */
     int64_t last_log = now_ms();
 
     int filled = 0; /* samples collected toward the next full 20 ms frame */
@@ -210,7 +211,13 @@ static void mic_stream_task(void *arg)
                      * upload (saves Wi-Fi bandwidth for the downlink, avoids echo). */
                     filled = 0;
                 } else if (filled >= samples) {
-                    if (ws_client_send_pcm((const uint8_t *)buf, filled * (int)sizeof(int16_t)) >= 0) {
+                    int64_t t0 = now_ms();
+                    int sent = ws_client_send_pcm((const uint8_t *)buf, filled * (int)sizeof(int16_t));
+                    int dt = (int)(now_ms() - t0);
+                    if (dt > max_send_ms) {
+                        max_send_ms = dt;
+                    }
+                    if (sent >= 0) {
                         send_ok++;
                     } else {
                         send_fail++;
@@ -223,10 +230,11 @@ static void mic_stream_task(void *arg)
                 vTaskDelay(1);
             }
             if (now_ms() - last_log >= 2000) {
-                ESP_LOGI(TAG, "mic: ready=%d read_ok=%d empty=%d i2s_err=0x%x sent=%d send_fail=%d peak=%d",
+                ESP_LOGI(TAG, "mic: ready=%d read_ok=%d empty=%d i2s_err=0x%x sent=%d send_fail=%d peak=%d max_send_ms=%d",
                          (int)audio_mic_ready(), read_ok, read_empty,
-                         (unsigned int)audio_last_mic_error(), send_ok, send_fail, peak);
-                read_ok = read_empty = send_ok = send_fail = peak = 0;
+                         (unsigned int)audio_last_mic_error(), send_ok, send_fail, peak,
+                         max_send_ms);
+                read_ok = read_empty = send_ok = send_fail = peak = max_send_ms = 0;
                 last_log = now_ms();
             }
         } else {

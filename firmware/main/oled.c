@@ -779,19 +779,30 @@ static void draw_weather(void)
 
     draw_weather_icon(s_wx_code, 24, 41, ph);
 
+    /* temperature with one decimal: "25" big, ".7" smaller (e.g. 25.7 C) */
+    int t10 = (int)lroundf(s_wx_temp * 10.0f);
+    int a10 = t10 < 0 ? -t10 : t10;
     char tb[8];
-    snprintf(tb, sizeof(tb), "%d", (int)lroundf(s_wx_temp));
+    snprintf(tb, sizeof(tb), "%s%d", t10 < 0 ? "-" : "", a10 / 10);
     int len = (int)strlen(tb);
-    const int x0 = 52;
+    const int x0 = 46;
     fb_text(x0, 24, tb, 3);
     int dx = x0 + len * 18;
+    int csc = 3;
+    if (len <= 2) { /* room for the decimal part */
+        char fr[4];
+        snprintf(fr, sizeof(fr), ".%d", a10 % 10);
+        fb_text(dx, 31, fr, 2); /* bottom-aligned with the big digits */
+        dx += 22;
+        csc = 2;
+    }
     fb_circle(dx + 2, 26, 2, false); /* degree sign */
-    fb_text(dx + 7, 24, "C", 3);
+    fb_text(dx + 7, 24, "C", csc);
 
-    fb_text(x0, 48, weather_desc(s_wx_code), 1);
+    fb_text(46, 48, weather_desc(s_wx_code), 1);
     char wb[16];
     snprintf(wb, sizeof(wb), "%d KM/H", (int)lroundf(s_wx_wind));
-    fb_text(x0, 57, wb, 1);
+    fb_text(46, 57, wb, 1);
 }
 
 static esp_err_t oled_flush(void)
