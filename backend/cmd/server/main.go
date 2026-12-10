@@ -41,6 +41,7 @@ func main() {
 		}
 		return lat, lon
 	})
+	hub.EnableWeatherPush()
 	srv := api.New(cfg, store, hub, g)
 
         log.Printf("nemo api listening on %s (gemini=%v)", cfg.HTTPAddr, g.Enabled())

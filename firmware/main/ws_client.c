@@ -21,6 +21,12 @@ static ws_emotion_cb_t s_on_emotion;
 static ws_mode_cb_t s_on_mode;
 static ws_weather_cb_t s_on_weather;
 static ws_pcm_cb_t s_on_pcm;
+static ws_weather_data_cb_t s_on_weather_data;
+
+void ws_client_set_weather_data_cb(ws_weather_data_cb_t cb)
+{
+    s_on_weather_data = cb;
+}
 
 static int64_t now_ms(void)
 {
@@ -83,6 +89,14 @@ static void handle_json(const char *text, int len)
         }
         if (cJSON_IsString(line) && s_on_weather) {
             s_on_weather(line->valuestring);
+        }
+    } else if (strcmp(type->valuestring, "weather") == 0) {
+        const cJSON *t = cJSON_GetObjectItem(root, "temp");
+        const cJSON *c = cJSON_GetObjectItem(root, "code");
+        const cJSON *w = cJSON_GetObjectItem(root, "wind");
+        if (cJSON_IsNumber(t) && cJSON_IsNumber(c) && s_on_weather_data) {
+            s_on_weather_data((float)t->valuedouble, c->valueint,
+                              cJSON_IsNumber(w) ? (float)w->valuedouble : 0.0f);
         }
     } else if (strcmp(type->valuestring, "session_start_ack") == 0) {
         s_session = true;
@@ -198,6 +212,11 @@ void ws_client_send_state(const char *emotion, const char *mode)
     send_text(buf);
 }
 
+void ws_client_request_weather(void)
+{
+    send_text("{\"type\":\"weather_request\"}");
+}
+
 void ws_client_session_start(void)
 {
     send_text("{\"type\":\"session_start\"}");
@@ -217,5 +236,5 @@ int ws_client_send_pcm(const uint8_t *data, int len)
     if (!esp_websocket_client_is_connected(s_client)) {
         return -1;
     }
-    return esp_websocket_client_send_bin(s_client, (const char *)data, len, pdMS_TO_TICKS(500));
+    return esp_websocket_client_send_bin(s_client, (const char *)data, len, pdMS_TO_TICKS(2000));
 }

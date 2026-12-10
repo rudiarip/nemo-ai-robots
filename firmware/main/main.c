@@ -56,6 +56,11 @@ static void on_weather(const char *line)
     mark_activity();
 }
 
+static void on_weather_data(float temp_c, int code, float wind_kmh)
+{
+    oled_set_weather(temp_c, code, wind_kmh); /* does not switch screens */
+}
+
 static void on_pcm(const uint8_t *data, int len)
 {
     audio_play_pcm(data, (size_t)len);
@@ -160,12 +165,21 @@ static void update_clock_from_sntp(void)
     char buf[8];
     snprintf(buf, sizeof(buf), "%02d:%02d", t.tm_hour, t.tm_min);
     oled_set_clock(buf);
+
+    static const char *const wd[] = {"MIN", "SEN", "SEL", "RAB", "KAM", "JUM", "SAB"};
+    static const char *const mo[] = {"JAN", "FEB", "MAR", "APR", "MEI", "JUN",
+                                     "JUL", "AGU", "SEP", "OKT", "NOV", "DES"};
+    char date[16];
+    snprintf(date, sizeof(date), "%s %d %s", wd[t.tm_wday % 7], t.tm_mday, mo[t.tm_mon % 12]);
+    oled_set_date(date);
 }
 
 static void mic_stream_task(void *arg)
 {
     (void)arg;
-    const int samples = (NEMO_MIC_RATE_HZ * NEMO_PCM_CHUNK_MS) / 1000;
+    /* Upload in 4 x 20 ms = 80 ms packets: 12 sends/s instead of 50 (much less airtime
+     * and TCP overhead on weak Wi-Fi; Gemini does not care about packet size). */
+    const int samples = ((NEMO_MIC_RATE_HZ * NEMO_PCM_CHUNK_MS) / 1000) * 4;
     int16_t *buf = calloc((size_t)samples, sizeof(int16_t));
     if (!buf) {
         vTaskDelete(NULL);
@@ -269,6 +283,7 @@ static void app_loop(void *arg)
                 const char *mode = oled_get_display_mode();
                 if (strcmp(mode, "face") == 0) {
                     oled_set_display_mode("weather");
+                    ws_client_request_weather(); /* refresh in the background */
                 } else {
                     oled_set_display_mode("face");
                 }
@@ -448,6 +463,7 @@ void app_main(void)
     init_sntp();
 
     ws_client_set_callbacks(on_emotion, on_mode, on_weather, on_pcm);
+    ws_client_set_weather_data_cb(on_weather_data);
 
     EventBits_t bits =
         xEventGroupWaitBits(s_wifi_eg, WIFI_OK_BIT, pdFALSE, pdTRUE, pdMS_TO_TICKS(30000));

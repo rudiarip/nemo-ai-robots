@@ -20,6 +20,11 @@ static char s_emotion[16] = "happy";
 static char s_clock[8] = "--:--";
 static char s_mode[16] = "face";
 static char s_weather[32] = "";
+static char s_date[16] = "";
+static bool s_wx_ok;
+static float s_wx_temp;
+static int s_wx_code;
+static float s_wx_wind;
 static uint8_t s_fb[128 * 64 / 8];
 
 static int64_t s_next_blink_us;
@@ -154,6 +159,15 @@ static const uint8_t FONT5x7_AZ[][5] = {
     {0x61, 0x51, 0x49, 0x45, 0x43}, /* Z */
 };
 
+/* . - / % ? */
+static const uint8_t FONT5x7_SYM[][5] = {
+    {0x00, 0x60, 0x60, 0x00, 0x00}, /* . */
+    {0x08, 0x08, 0x08, 0x08, 0x08}, /* - */
+    {0x20, 0x10, 0x08, 0x04, 0x02}, /* / */
+    {0x23, 0x13, 0x08, 0x64, 0x62}, /* % */
+    {0x02, 0x01, 0x51, 0x09, 0x06}, /* ? */
+};
+
 static void fb_draw_bits(int x, int y, const uint8_t *cols, int scale)
 {
     for (int col = 0; col < 5; col++) {
@@ -184,6 +198,26 @@ static void fb_glyph(int x, int y, char c, int scale)
     }
     if (c >= 'A' && c <= 'Z') {
         fb_draw_bits(x, y, FONT5x7_AZ[c - 'A'], scale);
+        return;
+    }
+    switch (c) {
+    case '.':
+        fb_draw_bits(x, y, FONT5x7_SYM[0], scale);
+        break;
+    case '-':
+        fb_draw_bits(x, y, FONT5x7_SYM[1], scale);
+        break;
+    case '/':
+        fb_draw_bits(x, y, FONT5x7_SYM[2], scale);
+        break;
+    case '%':
+        fb_draw_bits(x, y, FONT5x7_SYM[3], scale);
+        break;
+    case '?':
+        fb_draw_bits(x, y, FONT5x7_SYM[4], scale);
+        break;
+    default:
+        break;
     }
 }
 
@@ -575,39 +609,189 @@ static void draw_emotion_face(const char *e, bool blink)
     draw_mouth_nimo(e, mx, my, s_mouth, s_talking);
 }
 
+/* ---- info screens: clock + weather -------------------------------------------------- */
+
+static void draw_corner_brackets(void)
+{
+    const int L = 7;
+    fb_hline(0, 0, L);
+    fb_vline(0, 0, L);
+    fb_hline(127 - L + 1, 0, L);
+    fb_vline(127, 0, L);
+    fb_hline(0, 63, L);
+    fb_vline(0, 63 - L + 1, L);
+    fb_hline(127 - L + 1, 63, L);
+    fb_vline(127, 63 - L + 1, L);
+}
+
+static void fb_dotted_hline(int x, int y, int w)
+{
+    for (int i = 0; i < w; i += 3) {
+        fb_pixel(x + i, y, true);
+        fb_pixel(x + i + 1, y, true);
+    }
+}
+
 static void draw_clock_big(void)
 {
-    int len = (int)strlen(s_clock);
-    int scale = 3;
-    int w = len * 6 * scale;
-    int x = (128 - w) / 2;
-    fb_text(x < 0 ? 0 : x, 22, s_clock, scale);
+    int64_t ph = esp_timer_get_time() / 500000; /* colon blinks once per second */
+    char t[8];
+    snprintf(t, sizeof(t), "%s", s_clock);
+    if ((ph & 1) && t[2] == ':') {
+        t[2] = ' ';
+    }
+    const int scale = 4; /* 5 chars x 24 px = 120 px wide, 28 px tall */
+    int w = (int)strlen(t) * 6 * scale - scale;
+    fb_text((128 - w) / 2, 10, t, scale);
+
+    fb_dotted_hline(10, 43, 108);
+    if (s_date[0]) {
+        int dw = (int)strlen(s_date) * 12 - 2;
+        fb_text((128 - dw) / 2, 47, s_date, 2);
+    }
+    draw_corner_brackets();
+}
+
+/* Cloud silhouette ~31 x 21 px centred on (cx, cy). grow > 0 + on=false erases a halo. */
+static void cloud_shape(int cx, int cy, int grow, bool on)
+{
+    fb_fill_circle(cx - 9, cy + 3, 6 + grow, on);
+    fb_fill_circle(cx - 1, cy - 2, 9 + grow, on);
+    fb_fill_circle(cx + 9, cy + 3, 7 + grow, on);
+    fb_fill_rect(cx - 9 - grow, cy + 3, 19 + 2 * grow, 8 + grow, on);
+}
+
+static void draw_sun(int cx, int cy, int r, int ph)
+{
+    fb_fill_circle(cx, cy, r, true);
+    for (int i = 0; i < 8; i++) {
+        float a = (float)i * 0.785398f + (float)ph * 0.06f; /* slowly rotating rays */
+        int r1 = r + 3;
+        int r2 = r + 6 + ((i + ph / 3) & 1);               /* rays "twinkle" */
+        fb_line(cx + (int)(cosf(a) * (float)r1), cy + (int)(sinf(a) * (float)r1),
+                cx + (int)(cosf(a) * (float)r2), cy + (int)(sinf(a) * (float)r2));
+    }
+}
+
+/* Animated weather icon for a WMO weather code, centred on (cx, cy), ~40 px square. */
+static void draw_weather_icon(int code, int cx, int cy, int ph)
+{
+    int drift = ((ph / 6) % 4 == 1) ? 1 : (((ph / 6) % 4 == 3) ? -1 : 0);
+
+    if (code == 0) {
+        draw_sun(cx, cy, 8, ph);
+    } else if (code == 1 || code == 2) { /* sun peeking from behind a cloud */
+        draw_sun(cx - 7, cy - 6, 6, ph);
+        cloud_shape(cx + 4 + drift, cy + 5, 2, false);
+        cloud_shape(cx + 4 + drift, cy + 5, 0, true);
+    } else if (code == 3) { /* overcast: two clouds */
+        cloud_shape(cx + 7, cy - 6, -2, true);
+        cloud_shape(cx - 2 + drift, cy + 2, 2, false);
+        cloud_shape(cx - 2 + drift, cy + 2, 0, true);
+    } else if (code == 45 || code == 48) { /* fog */
+        cloud_shape(cx, cy - 8, 0, true);
+        for (int i = 0; i < 3; i++) {
+            int off = ((ph / 3) + i * 4) % 8 - 4;
+            fb_hline(cx - 14 + off, cy + 6 + i * 5, 22);
+        }
+    } else if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) { /* rain */
+        cloud_shape(cx, cy - 8, 0, true);
+        for (int i = 0; i < 3; i++) {
+            int x = cx - 9 + i * 9;
+            int y = cy + 5 + ((ph * 2 + i * 5) % 14);
+            fb_line(x, y, x - 2, y + 4);
+        }
+    } else if ((code >= 71 && code <= 77) || code == 85 || code == 86) { /* snow */
+        cloud_shape(cx, cy - 8, 0, true);
+        for (int i = 0; i < 4; i++) {
+            int x = cx - 12 + i * 8 + (((ph / 2) + i) % 3) - 1;
+            int y = cy + 5 + ((ph + i * 4) % 14);
+            fb_fill_rect(x, y, 2, 2, true);
+        }
+    } else if (code >= 95) { /* thunderstorm */
+        cloud_shape(cx, cy - 8, 0, true);
+        if ((ph / 2) % 3 != 0) {
+            for (int k = 0; k < 2; k++) {
+                fb_line(cx + 4 + k, cy + 3, cx - 2 + k, cy + 12);
+                fb_line(cx - 2 + k, cy + 12, cx + 3 + k, cy + 12);
+                fb_line(cx + 3 + k, cy + 12, cx - 1 + k, cy + 20);
+            }
+        }
+    } else {
+        cloud_shape(cx, cy, 0, true);
+        fb_text(cx - 2, cy - 2, "?", 1);
+    }
+}
+
+static const char *weather_desc(int code)
+{
+    if (code == 0) {
+        return "CERAH";
+    }
+    if (code == 1 || code == 2) {
+        return "AGAK BERAWAN";
+    }
+    if (code == 3) {
+        return "BERAWAN";
+    }
+    if (code == 45 || code == 48) {
+        return "BERKABUT";
+    }
+    if (code >= 51 && code <= 57) {
+        return "GERIMIS";
+    }
+    if ((code >= 61 && code <= 67) || (code >= 80 && code <= 82)) {
+        return "HUJAN";
+    }
+    if ((code >= 71 && code <= 77) || code == 85 || code == 86) {
+        return "SALJU";
+    }
+    if (code >= 95) {
+        return "BADAI PETIR";
+    }
+    return "CUACA";
 }
 
 static void draw_weather(void)
 {
-    /* tap-mode info screen: big clock + weather bars */
-    int len = (int)strlen(s_clock);
-    int scale = 2;
-    int w = len * 6 * scale;
-    int x = (128 - w) / 2;
-    fb_text(x < 0 ? 0 : x, 10, s_clock, scale);
-    if (s_weather[0]) {
-        int n = (int)strlen(s_weather);
-        if (n > 18) {
-            n = 18;
-        }
-        int bar_w = n > 0 ? (112 / n) : 4;
-        if (bar_w < 3) {
-            bar_w = 3;
-        }
-        for (int i = 0; i < n; i++) {
-            int h = 6 + (s_weather[i] % 10);
-            fb_fill_rect(8 + i * bar_w, 52 - h, bar_w - 1, h, true);
-        }
-    } else {
-        fb_hline(40, 48, 48);
+    /* tap-mode info screen: time + date on top, animated icon + temperature below */
+    int ph = (int)(esp_timer_get_time() / 150000);
+
+    fb_text(2, 2, s_clock, 2);
+    if (s_date[0]) {
+        int dw = (int)strlen(s_date) * 6 - 1;
+        fb_text(126 - dw, 5, s_date, 1);
     }
+    fb_dotted_hline(0, 19, 128);
+
+    if (!s_wx_ok) {
+        /* waiting for the first weather push from the server */
+        draw_weather_icon(3, 24, 41, ph);
+        fb_text(52, 28, "CUACA", 2);
+        char dots[12] = "MEMUAT";
+        int n = ph / 4 % 4;
+        for (int i = 0; i < n; i++) {
+            strcat(dots, ".");
+        }
+        fb_text(52, 48, dots, 1);
+        return;
+    }
+
+    draw_weather_icon(s_wx_code, 24, 41, ph);
+
+    char tb[8];
+    snprintf(tb, sizeof(tb), "%d", (int)lroundf(s_wx_temp));
+    int len = (int)strlen(tb);
+    const int x0 = 52;
+    fb_text(x0, 24, tb, 3);
+    int dx = x0 + len * 18;
+    fb_circle(dx + 2, 26, 2, false); /* degree sign */
+    fb_text(dx + 7, 24, "C", 3);
+
+    fb_text(x0, 48, weather_desc(s_wx_code), 1);
+    char wb[16];
+    snprintf(wb, sizeof(wb), "%d KM/H", (int)lroundf(s_wx_wind));
+    fb_text(x0, 57, wb, 1);
 }
 
 static esp_err_t oled_flush(void)
@@ -799,6 +983,25 @@ void oled_set_clock(const char *hhmm)
     s_dirty = true;
 }
 
+void oled_set_date(const char *text)
+{
+    if (!text) {
+        return;
+    }
+    snprintf(s_date, sizeof(s_date), "%s", text);
+    s_dirty = true;
+}
+
+void oled_set_weather(float temp_c, int code, float wind_kmh)
+{
+    s_wx_temp = temp_c;
+    s_wx_code = code;
+    s_wx_wind = wind_kmh;
+    s_wx_ok = true;
+    s_dirty = true;
+    ESP_LOGI(TAG, "weather: %.1fC code=%d wind=%.0f", (double)temp_c, code, (double)wind_kmh);
+}
+
 void oled_set_display_mode(const char *mode)
 {
     if (!mode) {
@@ -859,6 +1062,13 @@ void oled_tick(void)
         return;
     }
     if (strcmp(s_mode, "face") != 0) {
+        /* info screens animate: weather icon ~7 fps, blinking clock colon 2 Hz */
+        static int64_t next_anim;
+        int64_t t = esp_timer_get_time();
+        if (t >= next_anim) {
+            s_dirty = true;
+            next_anim = t + (strcmp(s_mode, "weather") == 0 ? 140000 : 500000);
+        }
         if (s_dirty) {
             oled_render();
         }

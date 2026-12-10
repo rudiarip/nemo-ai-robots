@@ -245,15 +245,30 @@ func (c *LiveClient) StartSession(ctx context.Context, deviceID string, h Sessio
 // openSession asks for input/output transcripts (used for diagnostics) and
 // transparently retries without them if the model rejects those fields.
 func (c *LiveClient) openSession(ctx context.Context, deviceID, model string, h SessionHandlers) (*LiveSession, error) {
-	s, err := c.openSessionOpts(ctx, deviceID, model, h, true)
-	if err != nil && strings.Contains(strings.ToLower(err.Error()), "transcription") {
-		log.Printf("gemini live: transcripts unsupported by %s, retrying without", model)
-		return c.openSessionOpts(ctx, deviceID, model, h, false)
+	// Most capable config first; degrade only when Gemini rejects the setup itself.
+	attempts := []struct {
+		transcribe, fastVAD bool
+		what                string
+	}{
+		{true, true, ""},
+		{true, false, "fast end-of-speech detection"},
+		{false, false, "transcripts"},
+	}
+	var s *LiveSession
+	var err error
+	for i, a := range attempts {
+		if i > 0 {
+			log.Printf("gemini live: setup rejected (%v); retrying without %s", err, attempts[i].what)
+		}
+		s, err = c.openSessionOpts(ctx, deviceID, model, h, a.transcribe, a.fastVAD)
+		if err == nil || isModelError(err) || !strings.Contains(err.Error(), "gemini setup failed") {
+			return s, err
+		}
 	}
 	return s, err
 }
 
-func (c *LiveClient) openSessionOpts(ctx context.Context, deviceID, model string, h SessionHandlers, transcribe bool) (*LiveSession, error) {
+func (c *LiveClient) openSessionOpts(ctx context.Context, deviceID, model string, h SessionHandlers, transcribe, fastVAD bool) (*LiveSession, error) {
 	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
 	endpoint := c.liveURL()
 	if !strings.Contains(endpoint, "key=") {
@@ -283,10 +298,22 @@ func (c *LiveClient) openSessionOpts(ctx context.Context, deviceID, model string
 			"tools": toolDeclarations(),
 		},
 	}
+	inner := setup["setup"].(map[string]any)
 	if transcribe {
-		inner := setup["setup"].(map[string]any)
 		inner["inputAudioTranscription"] = map[string]any{}
 		inner["outputAudioTranscription"] = map[string]any{}
+	}
+	if fastVAD {
+		// Reply sooner after the user stops talking: the default waits about a
+		// second of silence before the model starts answering.
+		inner["realtimeInputConfig"] = map[string]any{
+			"automaticActivityDetection": map[string]any{
+				"startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
+				"endOfSpeechSensitivity":   "END_SENSITIVITY_HIGH",
+				"prefixPaddingMs":          100,
+				"silenceDurationMs":        400,
+			},
+		}
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	if err := conn.WriteJSON(setup); err != nil {

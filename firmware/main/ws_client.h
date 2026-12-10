@@ -17,6 +17,11 @@ void ws_client_set_callbacks(ws_emotion_cb_t on_emotion, ws_mode_cb_t on_mode,
                             ws_weather_cb_t on_weather, ws_pcm_cb_t on_pcm);
 
 void ws_client_send_state(const char *emotion, const char *mode);
+/* Structured weather pushed by the server: temperature (C), WMO weather code, wind (km/h). */
+typedef void (*ws_weather_data_cb_t)(float temp_c, int code, float wind_kmh);
+void ws_client_set_weather_data_cb(ws_weather_data_cb_t cb);
+void ws_client_request_weather(void);
+
 void ws_client_session_start(void);
 void ws_client_session_end(void);
 /* Returns bytes sent, or -1 if not sent (no session / disconnected / send failed). */

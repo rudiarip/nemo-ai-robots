@@ -32,7 +32,7 @@ typedef struct {
 #define PLAY_QUEUE_SLOTS 24      /* 24 x 40 ms = ~1 s of audio */
 #define PLAY_PREBUFFER_FRAMES 4  /* ~160 ms before playback starts */
 #define PLAY_PREBUFFER_MAX_MS 300
-#define PLAY_TAIL_MS 500         /* mic stays muted this long after the last write */
+#define PLAY_TAIL_MS 300         /* mic stays muted this long after the last write */
 
 static volatile uint32_t s_last_play_tick;
 static volatile bool s_playing;

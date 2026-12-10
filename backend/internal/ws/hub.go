@@ -30,7 +30,7 @@ const (
 	playFrameBytes = 1920 // 40 ms @ 24 kHz PCM16 mono
 	playLead       = 600 * time.Millisecond
 	// Mic stays muted briefly after playback so the speaker is not heard as the user.
-	echoTail = 450 * time.Millisecond
+	echoTail = 300 * time.Millisecond
 )
 
 type voiceSession struct {
@@ -48,7 +48,14 @@ type voiceSession struct {
 	micSamples atomic.Int64
 	outBytes   atomic.Int64 // model audio received from Gemini
 	sentFrames atomic.Int64 // audio frames written to the robot
+
+	// reply latency: time from the last loud mic frame to the first model audio of a turn
+	lastLoud     atomic.Int64 // unix nano of last mic frame with speech-level peak
+	replyPending atomic.Bool
 }
+
+// speechPeak is the PCM16 peak above which a mic frame counts as "user is talking".
+const speechPeak = 3000
 
 // noteMic records level stats for a PCM16 LE mic frame.
 func (v *voiceSession) noteMic(pcm []byte) {
@@ -74,6 +81,10 @@ func (v *voiceSession) noteMic(pcm []byte) {
 	}
 	v.micSumSq.Add(sumSq)
 	v.micSamples.Add(int64(n))
+	if peak >= speechPeak {
+		v.lastLoud.Store(time.Now().UnixNano())
+		v.replyPending.Store(true)
+	}
 }
 
 // logStats prints one diagnostic line per interval while the session is open.
@@ -140,12 +151,85 @@ type Hub struct {
 
 	gemini     *gemini.LiveClient
 	weatherLoc func() (float64, float64)
+
+	// Weather screen on the robot: pushed on connect, every weatherEvery, and on request.
+	weatherPush  bool
+	fetchWeather func(lat, lon float64) (weather.Result, error)
+	wxMu         sync.Mutex
+	wxRes        weather.Result
+	wxAt         time.Time
 }
+
+const (
+	weatherEvery    = 10 * time.Minute
+	weatherCacheTTL = 5 * time.Minute
+)
 
 func NewHub(store *db.Store) *Hub {
 	return &Hub{
-		store:  store,
-		online: make(map[string]*deviceConn),
+		store:        store,
+		online:       make(map[string]*deviceConn),
+		fetchWeather: weather.Fetch,
+	}
+}
+
+// EnableWeatherPush makes the hub send {"type":"weather",...} to every device.
+// Call after EnableVoice so the configured location is used.
+func (h *Hub) EnableWeatherPush() { h.weatherPush = true }
+
+// currentWeather returns cached weather (<= weatherCacheTTL old) or fetches it.
+func (h *Hub) currentWeather() (weather.Result, error) {
+	h.wxMu.Lock()
+	defer h.wxMu.Unlock()
+	if !h.wxAt.IsZero() && time.Since(h.wxAt) < weatherCacheTTL {
+		return h.wxRes, nil
+	}
+	lat, lon := -6.2, 106.8
+	if h.weatherLoc != nil {
+		lat, lon = h.weatherLoc()
+	}
+	res, err := h.fetchWeather(lat, lon)
+	if err != nil {
+		if !h.wxAt.IsZero() {
+			return h.wxRes, nil // stale beats nothing
+		}
+		return res, err
+	}
+	h.wxRes, h.wxAt = res, time.Now()
+	return res, nil
+}
+
+// pushWeather sends the current weather to one device (no-op unless enabled).
+func (h *Hub) pushWeather(d *deviceConn) {
+	if !h.weatherPush {
+		return
+	}
+	res, err := h.currentWeather()
+	if err != nil {
+		log.Printf("device %s weather: %v", d.id, err)
+		return
+	}
+	_ = d.writeJSON(map[string]any{
+		"type": "weather",
+		"temp": res.TemperatureC,
+		"code": res.WeatherCode,
+		"desc": res.WeatherDescription,
+		"wind": res.WindSpeedKmh,
+	})
+}
+
+// weatherLoop refreshes the robot's weather until done is closed.
+func (h *Hub) weatherLoop(d *deviceConn, done <-chan struct{}) {
+	h.pushWeather(d)
+	t := time.NewTicker(weatherEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-t.C:
+			h.pushWeather(d)
+		}
 	}
 }
 
@@ -225,7 +309,13 @@ func (h *Hub) HandleDevice(w http.ResponseWriter, r *http.Request) {
 	_ = h.store.TouchDevice(device.ID)
 	log.Printf("device online: %s (%s)", device.Name, device.ID)
 
+	wxDone := make(chan struct{})
+	if h.weatherPush {
+		go h.weatherLoop(d, wxDone)
+	}
+
 	defer func() {
+		close(wxDone)
 		d.endVoice()
 		h.mu.Lock()
 		if h.online[device.ID] == d {
@@ -256,6 +346,8 @@ func (h *Hub) HandleDevice(w http.ResponseWriter, r *http.Request) {
 			_ = d.writeJSON(map[string]string{"type": "heartbeat_ack"})
 		case "state":
 			log.Printf("device %s state: %v", device.ID, msg)
+		case "weather_request":
+			go h.pushWeather(d)
 		case "session_start":
 			h.startVoice(d)
 		case "session_end":
@@ -308,6 +400,12 @@ func (h *Hub) startVoice(d *deviceConn) {
 		},
 		OnAudio: func(pcm []byte) {
 			vs.outBytes.Add(int64(len(pcm)))
+			if vs.replyPending.CompareAndSwap(true, false) {
+				if t := vs.lastLoud.Load(); t > 0 {
+					log.Printf("voice %s: reply latency %d ms (last speech -> first Nemo audio)",
+						d.id, time.Since(time.Unix(0, t)).Milliseconds())
+				}
+			}
 			vs.speakUntil.Store(time.Now().Add(echoTail).UnixNano())
 			select {
 			case vs.ch <- pcm:
@@ -455,11 +553,7 @@ func (h *Hub) handleTool(d *deviceConn, name string, args map[string]any) map[st
 		return map[string]any{"ok": true, "mode": m}
 
 	case "get_weather":
-		lat, lon := -6.2, 106.8
-		if h.weatherLoc != nil {
-			lat, lon = h.weatherLoc()
-		}
-		res, err := weather.Fetch(lat, lon)
+		res, err := h.currentWeather()
 		if err != nil {
 			return map[string]any{"ok": false, "error": err.Error()}
 		}
