@@ -209,13 +209,13 @@ void ws_client_session_end(void)
     s_session = false;
 }
 
-void ws_client_send_pcm(const uint8_t *data, int len)
+int ws_client_send_pcm(const uint8_t *data, int len)
 {
     if (!s_client || !s_authed || !s_session || !data || len <= 0) {
-        return;
+        return -1;
     }
     if (!esp_websocket_client_is_connected(s_client)) {
-        return;
+        return -1;
     }
-    esp_websocket_client_send_bin(s_client, (const char *)data, len, pdMS_TO_TICKS(500));
+    return esp_websocket_client_send_bin(s_client, (const char *)data, len, pdMS_TO_TICKS(500));
 }

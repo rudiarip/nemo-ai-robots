@@ -18,36 +18,92 @@ static i2s_chan_handle_t s_tx;
 static bool s_ok;
 static bool s_capture;
 static QueueHandle_t s_play_q;
+static bool s_mic_ready;
+static int s_last_rx_err;
+static float s_dc_prev_x, s_dc_prev_y;
 
 typedef struct {
     uint8_t *data;
     size_t len;
 } play_msg_t;
 
+/* Jitter buffer: Wi-Fi + tunnel deliver audio in bursts. Start playing only once a few
+ * frames are queued, and drop back to "buffering" after an underrun instead of stuttering. */
+#define PLAY_QUEUE_SLOTS 24      /* 24 x 40 ms = ~1 s of audio */
+#define PLAY_PREBUFFER_FRAMES 4  /* ~160 ms before playback starts */
+#define PLAY_PREBUFFER_MAX_MS 300
+#define PLAY_TAIL_MS 500         /* mic stays muted this long after the last write */
+
+static volatile uint32_t s_last_play_tick;
+static volatile bool s_playing;
+
 static void play_task(void *arg)
 {
     (void)arg;
     play_msg_t msg;
+    bool playing = false;
+    TickType_t first = 0;
     while (1) {
-        if (xQueueReceive(s_play_q, &msg, portMAX_DELAY) != pdTRUE) {
+        UBaseType_t queued = uxQueueMessagesWaiting(s_play_q);
+        if (!playing) {
+            if (queued == 0) {
+                first = 0;
+                s_playing = false;
+                vTaskDelay(1); /* tick = 10 ms */
+                continue;
+            }
+            if (first == 0) {
+                first = xTaskGetTickCount();
+            }
+            if (queued >= PLAY_PREBUFFER_FRAMES ||
+                (xTaskGetTickCount() - first) >= pdMS_TO_TICKS(PLAY_PREBUFFER_MAX_MS)) {
+                playing = true;
+            } else {
+                vTaskDelay(1);
+                continue;
+            }
+        }
+        if (xQueueReceive(s_play_q, &msg, pdMS_TO_TICKS(150)) != pdTRUE) {
+            playing = false; /* underrun / end of reply: refill before resuming */
+            first = 0;
             continue;
         }
         if (!s_tx || !msg.data || !msg.len) {
             free(msg.data);
             continue;
         }
+        s_playing = true;
+        s_last_play_tick = xTaskGetTickCount();
         size_t written = 0;
         i2s_channel_write(s_tx, msg.data, msg.len, &written, pdMS_TO_TICKS(500));
+        s_last_play_tick = xTaskGetTickCount();
         free(msg.data);
     }
 }
 
+bool audio_playback_active(void)
+{
+    if (s_play_q && uxQueueMessagesWaiting(s_play_q) > 0) {
+        return true;
+    }
+    if (s_playing) {
+        return true;
+    }
+    return (xTaskGetTickCount() - s_last_play_tick) < pdMS_TO_TICKS(PLAY_TAIL_MS) &&
+           s_last_play_tick != 0;
+}
+
 void audio_init(void)
 {
-    s_play_q = xQueueCreate(8, sizeof(play_msg_t));
+    s_play_q = xQueueCreate(PLAY_QUEUE_SLOTS, sizeof(play_msg_t));
 
     i2s_chan_config_t rx_chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     i2s_chan_config_t tx_chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_1, I2S_ROLE_MASTER);
+    /* Speaker: ~160 ms of hardware buffering, and emit silence (not a repeated buffer =
+     * buzz/stutter) if the queue ever runs dry. */
+    tx_chan_cfg.dma_desc_num = 8;
+    tx_chan_cfg.dma_frame_num = 480;
+    tx_chan_cfg.auto_clear = true;
 
     esp_err_t err = i2s_new_channel(&rx_chan_cfg, NULL, &s_rx);
     if (err != ESP_OK) {
@@ -93,7 +149,9 @@ void audio_init(void)
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "mic init failed: %s (OK if mic not wired yet)", esp_err_to_name(err));
     } else {
-        i2s_channel_enable(s_rx);
+        err = i2s_channel_enable(s_rx);
+        s_mic_ready = (err == ESP_OK);
+        ESP_LOGI(TAG, "mic channel enable: %s", esp_err_to_name(err));
     }
 
     /* Soft-start: let 3V3 settle before clocking the amp (largest inrush) */
@@ -141,31 +199,55 @@ void audio_play_pcm(const uint8_t *data, size_t len)
         return;
     }
     memcpy(msg.data, data, len);
-    if (xQueueSend(s_play_q, &msg, 0) != pdTRUE) {
+    /* Wait briefly rather than drop audio (a dropped frame is an audible gap). */
+    if (xQueueSend(s_play_q, &msg, pdMS_TO_TICKS(40)) != pdTRUE) {
         free(msg.data);
     }
 }
 
+int audio_last_mic_error(void)
+{
+    return s_last_rx_err;
+}
+
+bool audio_mic_ready(void)
+{
+    return s_mic_ready;
+}
+
 int audio_read_mic(int16_t *buf, int max_samples)
 {
-    if (!s_ok || !s_rx || !buf || max_samples <= 0) {
+    if (!s_ok || !s_rx || !s_mic_ready || !buf || max_samples <= 0) {
         return 0;
     }
 
-    /* INMP441: 32-bit slots, take upper 16 bits */
+    /* INMP441: 24-bit data in a 32-bit slot */
     int32_t raw[320];
     int n = max_samples;
     if (n > 320) {
         n = 320;
     }
     size_t bytes_read = 0;
-    esp_err_t err = i2s_channel_read(s_rx, raw, n * sizeof(int32_t), &bytes_read, pdMS_TO_TICKS(40));
-    if (err != ESP_OK || bytes_read == 0) {
+    esp_err_t err = i2s_channel_read(s_rx, raw, n * sizeof(int32_t), &bytes_read, pdMS_TO_TICKS(60));
+    s_last_rx_err = (int)err;
+    /* A timeout can still deliver a partial buffer — use it instead of dropping it. */
+    if (bytes_read == 0) {
         return 0;
     }
     int samples = (int)(bytes_read / sizeof(int32_t));
+
+    /* The INMP441 carries a DC offset: x2 gain (>>15) + one-pole DC blocker, saturating. */
     for (int i = 0; i < samples; i++) {
-        buf[i] = (int16_t)(raw[i] >> 16);
+        float x = (float)(raw[i] >> 15);
+        float y = x - s_dc_prev_x + 0.995f * s_dc_prev_y;
+        s_dc_prev_x = x;
+        s_dc_prev_y = y;
+        if (y > 32767.0f) {
+            y = 32767.0f;
+        } else if (y < -32768.0f) {
+            y = -32768.0f;
+        }
+        buf[i] = (int16_t)y;
     }
     return samples;
 }

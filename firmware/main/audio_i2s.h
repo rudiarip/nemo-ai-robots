@@ -14,3 +14,10 @@ void audio_play_pcm(const uint8_t *data, size_t len);
 
 /* Called from mic task / app — fills buf with 16 kHz mono PCM; returns bytes */
 int audio_read_mic(int16_t *buf, int max_samples);
+
+/* True while the speaker has queued/playing audio (plus a short tail). */
+bool audio_playback_active(void);
+
+/* Diagnostics: last i2s_channel_read result (0 = ESP_OK) and whether the mic channel is up. */
+int audio_last_mic_error(void);
+bool audio_mic_ready(void);

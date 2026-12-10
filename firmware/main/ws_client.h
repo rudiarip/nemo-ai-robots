@@ -19,4 +19,5 @@ void ws_client_set_callbacks(ws_emotion_cb_t on_emotion, ws_mode_cb_t on_mode,
 void ws_client_send_state(const char *emotion, const char *mode);
 void ws_client_session_start(void);
 void ws_client_session_end(void);
-void ws_client_send_pcm(const uint8_t *data, int len);
+/* Returns bytes sent, or -1 if not sent (no session / disconnected / send failed). */
+int ws_client_send_pcm(const uint8_t *data, int len);

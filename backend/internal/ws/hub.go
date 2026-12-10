@@ -25,10 +25,10 @@ var upgrader = websocket.Upgrader{
 
 const (
 	maxVoiceSession = 10 * time.Minute
-	// Firmware play queue holds 8 messages; send 40 ms frames and never run
-	// more than playLead ahead of real time.
+	// Firmware play queue holds 24 frames (~1 s) behind a ~160 ms jitter buffer; send
+	// 40 ms frames and stay ~600 ms ahead of real time so Wi-Fi/tunnel hiccups are absorbed.
 	playFrameBytes = 1920 // 40 ms @ 24 kHz PCM16 mono
-	playLead       = 250 * time.Millisecond
+	playLead       = 600 * time.Millisecond
 	// Mic stays muted briefly after playback so the speaker is not heard as the user.
 	echoTail = 450 * time.Millisecond
 )

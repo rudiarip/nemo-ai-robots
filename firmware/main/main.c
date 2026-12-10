@@ -171,16 +171,54 @@ static void mic_stream_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
+    /* Diagnostics: one serial line every 2 s while a voice session is active. */
+    int read_ok = 0, read_empty = 0, send_ok = 0, send_fail = 0, peak = 0;
+    int64_t last_log = now_ms();
+
+    int filled = 0; /* samples collected toward the next full 20 ms frame */
+
     while (1) {
         if (audio_capture_enabled() && ws_client_session_active()) {
-            int n = audio_read_mic(buf, samples);
+            /* NOTE: FreeRTOS tick is 10 ms here (CONFIG_FREERTOS_HZ=100), so any
+             * pdMS_TO_TICKS(<10) is 0 ticks = no sleep at all. Always yield >= 1 tick. */
+            int n = audio_read_mic(buf + filled, samples - filled);
             if (n > 0) {
-                ws_client_send_pcm((const uint8_t *)buf, n * (int)sizeof(int16_t));
+                read_ok++;
+                for (int i = filled; i < filled + n; i++) {
+                    int a = buf[i] < 0 ? -buf[i] : buf[i];
+                    if (a > peak) {
+                        peak = a;
+                    }
+                }
+                filled += n;
+                if (audio_playback_active()) {
+                    /* Half-duplex: Nemo is speaking. Keep draining the mic, but don't
+                     * upload (saves Wi-Fi bandwidth for the downlink, avoids echo). */
+                    filled = 0;
+                } else if (filled >= samples) {
+                    if (ws_client_send_pcm((const uint8_t *)buf, filled * (int)sizeof(int16_t)) >= 0) {
+                        send_ok++;
+                    } else {
+                        send_fail++;
+                        vTaskDelay(1);
+                    }
+                    filled = 0;
+                }
             } else {
-                vTaskDelay(pdMS_TO_TICKS(5));
+                read_empty++;
+                vTaskDelay(1);
+            }
+            if (now_ms() - last_log >= 2000) {
+                ESP_LOGI(TAG, "mic: ready=%d read_ok=%d empty=%d i2s_err=0x%x sent=%d send_fail=%d peak=%d",
+                         (int)audio_mic_ready(), read_ok, read_empty,
+                         (unsigned int)audio_last_mic_error(), send_ok, send_fail, peak);
+                read_ok = read_empty = send_ok = send_fail = peak = 0;
+                last_log = now_ms();
             }
         } else {
+            filled = 0;
             vTaskDelay(pdMS_TO_TICKS(50));
+            last_log = now_ms();
         }
     }
 }
@@ -432,6 +470,7 @@ void app_main(void)
     oled_set_clock("--:--");
     mark_activity();
 
-    xTaskCreate(mic_stream_task, "mic", 6144, NULL, 6, NULL);
+    /* Priority 4: must stay BELOW the websocket task (5) or it starves Wi-Fi/WS. */
+    xTaskCreate(mic_stream_task, "mic", 6144, NULL, 4, NULL);
     xTaskCreate(app_loop, "app_loop", 6144, NULL, 5, NULL);
 }
