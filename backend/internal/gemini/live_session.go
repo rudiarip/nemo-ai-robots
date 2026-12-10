@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -56,8 +57,8 @@ type LiveSession struct {
 	done     chan struct{}
 }
 
-func (c *LiveClient) liveModel() string {
-	m := strings.TrimSpace(c.Model)
+func normalizeModel(m string) string {
+	m = strings.TrimSpace(m)
 	if m == "" {
 		m = defaultLiveModel
 	}
@@ -65,6 +66,95 @@ func (c *LiveClient) liveModel() string {
 		m = "models/" + m
 	}
 	return m
+}
+
+// liveModel returns the model to use: an auto-discovered fallback if the
+// configured one was rejected earlier, otherwise the configured model.
+func (c *LiveClient) liveModel() string {
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+	if c.resolved != "" {
+		return c.resolved
+	}
+	return normalizeModel(c.Model)
+}
+
+func isModelError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	return strings.Contains(s, "is not found") ||
+		strings.Contains(s, "not supported for bidiGenerateContent")
+}
+
+// pickLiveModel chooses the best Live model from names that support
+// bidiGenerateContent: native-audio first, stable before preview/exp,
+// then the lexicographically greatest name.
+func pickLiveModel(names []string) string {
+	score := func(n string) int {
+		s := 0
+		if strings.Contains(n, "native-audio") {
+			s += 4
+		} else if strings.Contains(n, "live") {
+			s += 2
+		}
+		if !strings.Contains(n, "preview") && !strings.Contains(n, "exp") {
+			s++
+		}
+		return s
+	}
+	best := ""
+	for _, n := range names {
+		if best == "" || score(n) > score(best) || (score(n) == score(best) && n > best) {
+			best = n
+		}
+	}
+	return best
+}
+
+// DiscoverLiveModels lists models for this API key that support Live (bidiGenerateContent).
+func (c *LiveClient) DiscoverLiveModels(ctx context.Context) ([]string, error) {
+	u := c.ModelsURL
+	if u == "" {
+		u = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("x-goog-api-key", c.APIKey)
+	client := c.HTTP
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("list models: http %d", resp.StatusCode)
+	}
+	var body struct {
+		Models []struct {
+			Name    string   `json:"name"`
+			Methods []string `json:"supportedGenerationMethods"`
+		} `json:"models"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, m := range body.Models {
+		for _, method := range m.Methods {
+			if method == "bidiGenerateContent" {
+				out = append(out, m.Name)
+				break
+			}
+		}
+	}
+	return out, nil
 }
 
 func (c *LiveClient) liveURL() string {
@@ -116,10 +206,41 @@ func toolDeclarations() []map[string]any {
 }
 
 // StartSession opens a Gemini Live connection and waits for setupComplete.
+// If the configured model is rejected, it discovers a Live model available to
+// this API key and retries once (the choice is remembered and logged).
 func (c *LiveClient) StartSession(ctx context.Context, deviceID string, h SessionHandlers) (*LiveSession, error) {
 	if !c.Enabled() {
 		return nil, fmt.Errorf("GEMINI_API_KEY not configured")
 	}
+	model := c.liveModel()
+	s, err := c.openSession(ctx, deviceID, model, h)
+	if err == nil || !isModelError(err) {
+		return s, err
+	}
+
+	names, derr := c.DiscoverLiveModels(ctx)
+	if derr != nil {
+		log.Printf("gemini live: model %s rejected and model discovery failed: %v", model, derr)
+		return nil, err
+	}
+	log.Printf("gemini live: model %s rejected; Live-capable models for this key: %v", model, names)
+	alt := pickLiveModel(names)
+	if alt == "" || alt == model {
+		return nil, err
+	}
+	s, err2 := c.openSession(ctx, deviceID, alt, h)
+	if err2 != nil {
+		return nil, err2
+	}
+	c.rmu.Lock()
+	c.resolved = alt
+	c.rmu.Unlock()
+	log.Printf("gemini live: using %s (set GEMINI_MODEL=%s in .env to make this permanent)",
+		alt, strings.TrimPrefix(alt, "models/"))
+	return s, nil
+}
+
+func (c *LiveClient) openSession(ctx context.Context, deviceID, model string, h SessionHandlers) (*LiveSession, error) {
 
 	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
 	endpoint := c.liveURL()
@@ -140,7 +261,7 @@ func (c *LiveClient) StartSession(ctx context.Context, deviceID string, h Sessio
 
 	setup := map[string]any{
 		"setup": map[string]any{
-			"model": c.liveModel(),
+			"model": model,
 			"generationConfig": map[string]any{
 				"responseModalities": []string{"AUDIO"},
 			},
@@ -162,7 +283,7 @@ func (c *LiveClient) StartSession(ctx context.Context, deviceID string, h Sessio
 		_, data, err := conn.ReadMessage()
 		if err != nil {
 			conn.Close()
-			return nil, fmt.Errorf("gemini setup failed (model %s): %w", c.liveModel(), err)
+			return nil, fmt.Errorf("gemini setup failed (model %s): %w", model, err)
 		}
 		var m serverMessage
 		if json.Unmarshal(data, &m) != nil {
@@ -176,7 +297,7 @@ func (c *LiveClient) StartSession(ctx context.Context, deviceID string, h Sessio
 
 	s := &LiveSession{deviceID: deviceID, conn: conn, h: h, done: make(chan struct{})}
 	go s.readLoop()
-	log.Printf("gemini live: session ready device=%s model=%s", deviceID, c.liveModel())
+	log.Printf("gemini live: session ready device=%s model=%s", deviceID, model)
 	return s, nil
 }
 

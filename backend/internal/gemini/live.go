@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -16,10 +17,14 @@ const defaultTextModel = "gemini-3.1-flash-lite"
 // LiveClient talks to Gemini: REST text (Chat/Test) and Live voice sessions
 // (see live_session.go).
 type LiveClient struct {
-	APIKey  string
-	Model   string
-	LiveURL string // override for tests; empty = Google endpoint
-	HTTP    *http.Client
+	APIKey    string
+	Model     string
+	LiveURL   string // override for tests; empty = Google endpoint
+	ModelsURL string // override for tests; empty = Google models list
+	HTTP      *http.Client
+
+	rmu      sync.Mutex
+	resolved string // live model found by auto-discovery (when Model is invalid)
 }
 
 func New(apiKey, model string) *LiveClient {

@@ -171,6 +171,82 @@ func TestLiveSessionRoundTrip(t *testing.T) {
 	}
 }
 
+func TestPickLiveModel(t *testing.T) {
+	got := pickLiveModel([]string{
+		"models/gemini-2.0-flash-live-001",
+		"models/gemini-2.5-flash-native-audio-preview-09-2025",
+		"models/gemini-2.5-flash-native-audio-latest",
+	})
+	if got != "models/gemini-2.5-flash-native-audio-latest" {
+		t.Fatalf("picked %s", got)
+	}
+	if pickLiveModel(nil) != "" {
+		t.Fatal("empty list should pick nothing")
+	}
+}
+
+// Real Gemini closes with 1008 "... is not found ..." for a bad model name.
+// StartSession must discover a valid Live model and retry.
+func TestStartSessionFallsBackToDiscoveredModel(t *testing.T) {
+	up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	attempts := make(chan string, 4)
+	ws := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var m map[string]any
+		if conn.ReadJSON(&m) != nil {
+			return
+		}
+		model := m["setup"].(map[string]any)["model"].(string)
+		attempts <- model
+		if model != "models/good-native-audio" {
+			_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(
+				websocket.ClosePolicyViolation,
+				model+" is not found for API version v1beta, or is not supported for bidiGenerateContent."))
+			return
+		}
+		_ = conn.WriteJSON(map[string]any{"setupComplete": map[string]any{}})
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer ws.Close()
+
+	rest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"models":[
+			{"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]},
+			{"name":"models/good-native-audio","supportedGenerationMethods":["bidiGenerateContent"]}]}`))
+	}))
+	defer rest.Close()
+
+	c := New("k", "old-invalid-model")
+	c.LiveURL = "ws" + strings.TrimPrefix(ws.URL, "http")
+	c.ModelsURL = rest.URL
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s, err := c.StartSession(ctx, "d", SessionHandlers{})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	defer s.Close()
+
+	if first := <-attempts; first != "models/old-invalid-model" {
+		t.Fatalf("first attempt = %s", first)
+	}
+	if second := <-attempts; second != "models/good-native-audio" {
+		t.Fatalf("second attempt = %s", second)
+	}
+	if c.liveModel() != "models/good-native-audio" {
+		t.Fatalf("fallback not remembered: %s", c.liveModel())
+	}
+}
+
 func TestStartSessionWithoutKey(t *testing.T) {
 	c := New("", "")
 	if _, err := c.StartSession(context.Background(), "d", SessionHandlers{}); err == nil {
