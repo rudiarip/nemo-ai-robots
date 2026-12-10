@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -37,6 +38,67 @@ type voiceSession struct {
 	ch         chan []byte
 	cancel     context.CancelFunc
 	speakUntil atomic.Int64 // unix nano; mic muted until then
+
+	// diagnostics (reset every log tick)
+	micFrames  atomic.Int64
+	micBytes   atomic.Int64
+	micMuted_  atomic.Int64 // frames dropped while Nemo speaks
+	micPeak    atomic.Int64
+	micSumSq   atomic.Int64
+	micSamples atomic.Int64
+	outBytes   atomic.Int64 // model audio received from Gemini
+	sentFrames atomic.Int64 // audio frames written to the robot
+}
+
+// noteMic records level stats for a PCM16 LE mic frame.
+func (v *voiceSession) noteMic(pcm []byte) {
+	v.micFrames.Add(1)
+	v.micBytes.Add(int64(len(pcm)))
+	var peak, sumSq int64
+	n := len(pcm) / 2
+	for i := 0; i < n; i++ {
+		s := int64(int16(uint16(pcm[2*i]) | uint16(pcm[2*i+1])<<8))
+		if s < 0 {
+			s = -s
+		}
+		if s > peak {
+			peak = s
+		}
+		sumSq += s * s
+	}
+	for {
+		cur := v.micPeak.Load()
+		if peak <= cur || v.micPeak.CompareAndSwap(cur, peak) {
+			break
+		}
+	}
+	v.micSumSq.Add(sumSq)
+	v.micSamples.Add(int64(n))
+}
+
+// logStats prints one diagnostic line per interval while the session is open.
+func (v *voiceSession) logStats(ctx context.Context, deviceID string) {
+	t := time.NewTicker(3 * time.Second)
+	defer t.Stop()
+	for tick := 1; ; tick++ {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		frames, muted, out, sent := v.micFrames.Swap(0), v.micMuted_.Swap(0), v.outBytes.Swap(0), v.sentFrames.Swap(0)
+		bytes, peak := v.micBytes.Swap(0), v.micPeak.Swap(0)
+		sumSq, n := v.micSumSq.Swap(0), v.micSamples.Swap(0)
+		if frames == 0 && muted == 0 && out == 0 && sent == 0 && tick > 3 {
+			continue // stay quiet once it is clearly idle
+		}
+		rms := int64(0)
+		if n > 0 {
+			rms = int64(math.Sqrt(float64(sumSq) / float64(n)))
+		}
+		log.Printf("voice %s: mic frames=%d bytes=%d peak=%d rms=%d muted=%d | gemini audio=%dB sent=%d frames",
+			deviceID, frames, bytes, peak, rms, muted, out, sent)
+	}
 }
 
 func (v *voiceSession) micMuted() bool {
@@ -208,9 +270,14 @@ func (h *Hub) HandleDevice(w http.ResponseWriter, r *http.Request) {
 // forwardMic relays robot PCM16 @16 kHz to Gemini (half-duplex: muted while Nemo speaks).
 func (h *Hub) forwardMic(d *deviceConn, pcm []byte) {
 	vs := d.session()
-	if vs == nil || vs.gs == nil || vs.micMuted() {
+	if vs == nil || vs.gs == nil {
 		return
 	}
+	if vs.micMuted() {
+		vs.micMuted_.Add(1)
+		return
+	}
+	vs.noteMic(pcm)
 	if err := vs.gs.SendAudio(pcm); err != nil {
 		log.Printf("device %s mic->gemini: %v", d.id, err)
 	}
@@ -229,7 +296,18 @@ func (h *Hub) startVoice(d *deviceConn) {
 	vs := &voiceSession{ch: make(chan []byte, 512), cancel: cancel}
 
 	handlers := gemini.SessionHandlers{
+		OnTranscript: func(input bool, text string) {
+			who := "nemo said"
+			if input {
+				who = "heard"
+			}
+			log.Printf("voice %s: %s: %q", d.id, who, text)
+		},
+		OnTurnComplete: func() {
+			log.Printf("voice %s: turn complete", d.id)
+		},
 		OnAudio: func(pcm []byte) {
+			vs.outBytes.Add(int64(len(pcm)))
 			vs.speakUntil.Store(time.Now().Add(echoTail).UnixNano())
 			select {
 			case vs.ch <- pcm:
@@ -246,6 +324,7 @@ func (h *Hub) startVoice(d *deviceConn) {
 			}
 		},
 		OnToolCall: func(name string, args map[string]any) map[string]any {
+			log.Printf("voice %s: tool %s %v", d.id, name, args)
 			return h.handleTool(d, name, args)
 		},
 		OnClose: func(err error) {
@@ -283,6 +362,7 @@ func (h *Hub) startVoice(d *deviceConn) {
 	d.mu.Unlock()
 
 	go h.runPacer(ctx, d, vs)
+	go vs.logStats(ctx, d.id)
 	go func() {
 		<-ctx.Done() // max duration or explicit end
 		gs.Close()
@@ -341,6 +421,7 @@ func (h *Hub) runPacer(ctx context.Context, d *deviceConn, vs *voiceSession) {
 				if err := d.writeBinary(part); err != nil {
 					return
 				}
+				vs.sentFrames.Add(1)
 			}
 		}
 	}

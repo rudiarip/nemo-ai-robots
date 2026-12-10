@@ -43,6 +43,8 @@ type SessionHandlers struct {
 	OnInterrupted func()
 	// OnToolCall runs a tool and returns the response object for the model.
 	OnToolCall func(name string, args map[string]any) map[string]any
+	// OnTranscript delivers what Gemini heard (input=true) and what it said (input=false).
+	OnTranscript func(input bool, text string)
 	// OnClose fires once when the session ends (err == nil for a normal close).
 	OnClose func(err error)
 }
@@ -240,8 +242,18 @@ func (c *LiveClient) StartSession(ctx context.Context, deviceID string, h Sessio
 	return s, nil
 }
 
+// openSession asks for input/output transcripts (used for diagnostics) and
+// transparently retries without them if the model rejects those fields.
 func (c *LiveClient) openSession(ctx context.Context, deviceID, model string, h SessionHandlers) (*LiveSession, error) {
+	s, err := c.openSessionOpts(ctx, deviceID, model, h, true)
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "transcription") {
+		log.Printf("gemini live: transcripts unsupported by %s, retrying without", model)
+		return c.openSessionOpts(ctx, deviceID, model, h, false)
+	}
+	return s, err
+}
 
+func (c *LiveClient) openSessionOpts(ctx context.Context, deviceID, model string, h SessionHandlers, transcribe bool) (*LiveSession, error) {
 	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
 	endpoint := c.liveURL()
 	if !strings.Contains(endpoint, "key=") {
@@ -270,6 +282,11 @@ func (c *LiveClient) openSession(ctx context.Context, deviceID, model string, h 
 			},
 			"tools": toolDeclarations(),
 		},
+	}
+	if transcribe {
+		inner := setup["setup"].(map[string]any)
+		inner["inputAudioTranscription"] = map[string]any{}
+		inner["outputAudioTranscription"] = map[string]any{}
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	if err := conn.WriteJSON(setup); err != nil {
@@ -313,8 +330,14 @@ type serverMessage struct {
 				} `json:"inlineData"`
 			} `json:"parts"`
 		} `json:"modelTurn"`
-		TurnComplete bool `json:"turnComplete"`
-		Interrupted  bool `json:"interrupted"`
+		TurnComplete       bool `json:"turnComplete"`
+		Interrupted        bool `json:"interrupted"`
+		InputTranscription *struct {
+			Text string `json:"text"`
+		} `json:"inputTranscription"`
+		OutputTranscription *struct {
+			Text string `json:"text"`
+		} `json:"outputTranscription"`
 	} `json:"serverContent"`
 	ToolCall *struct {
 		FunctionCalls []struct {
@@ -356,6 +379,14 @@ func (s *LiveSession) readLoop() {
 		}
 
 		if sc := m.ServerContent; sc != nil {
+			if s.h.OnTranscript != nil {
+				if t := sc.InputTranscription; t != nil && t.Text != "" {
+					s.h.OnTranscript(true, t.Text)
+				}
+				if t := sc.OutputTranscription; t != nil && t.Text != "" {
+					s.h.OnTranscript(false, t.Text)
+				}
+			}
 			if sc.Interrupted && s.h.OnInterrupted != nil {
 				s.h.OnInterrupted()
 			}
