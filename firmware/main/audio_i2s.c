@@ -96,6 +96,9 @@ void audio_init(void)
         i2s_channel_enable(s_rx);
     }
 
+    /* Soft-start: let 3V3 settle before clocking the amp (largest inrush) */
+    vTaskDelay(pdMS_TO_TICKS(250));
+
     err = i2s_channel_init_std_mode(s_tx, &tx_cfg);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "amp init failed: %s (OK if MAX98357 not wired yet)", esp_err_to_name(err));

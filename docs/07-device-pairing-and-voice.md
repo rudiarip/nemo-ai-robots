@@ -13,14 +13,29 @@
 
 ## Voice session (arsitektur)
 
-1. Touch / wake di device → kirim `session_start`
-2. Device stream binary PCM 16 kHz ke `/ws/device`
-3. Go proxy membuka / memakai sesi **Gemini Live**
-4. Audio balasan 24 kHz binary kembali ke device → I2S amp
-5. Tool call (`set_emotion`, `set_display_mode`, `get_weather`) dikirim sebagai JSON text frame
+1. Tap lama di device → kirim `session_start`
+2. Backend membuka sesi **Gemini Live** (`live_session.go`), membalas `session_start_ack`
+3. Device stream binary PCM 16 kHz (20 ms/frame) → diteruskan ke Gemini
+4. Audio balasan 24 kHz dikirim balik sebagai binary frame 40 ms, dipacing ~real-time
+   (antrean firmware hanya 8 slot) → I2S amp
+5. Tool call Gemini dijalankan backend:
+   - `set_emotion` → JSON `set_emotion` ke OLED
+   - `set_display_mode` → JSON `set_display_mode`
+   - `get_weather` → hasil dikembalikan ke Gemini, lalu diucapkan
+6. Tap lama lagi → `session_end`. Sesi otomatis berhenti setelah 10 menit.
 
-Scaffold tahap ini: WS auth + heartbeat + control JSON + stub Live connector.  
-Duplex audio production dilengkapi di batch firmware berikutnya; kontrak framing sudah dikunci di [01-architecture.md](01-architecture.md).
+Catatan perilaku:
+- **Half-duplex**: mic dimute server saat Nemo bicara (+0,45 s) supaya suara speaker
+  tidak terdengar sebagai suara pengguna. Tunggu Nemo selesai, baru bicara.
+- Jika Gemini gagal (API key kosong / nama model salah), robot menerima `error` +
+  `session_end_ack`; alasan lengkap ada di log backend (`start voice: ...`).
+
+Cara tes:
+1. Isi `GEMINI_API_KEY` (dan cek `GEMINI_MODEL`) di `.env` server, restart backend.
+2. Robot online → tap lama → bicara, tunggu jawaban suara.
+3. Tes otomatis tanpa hardware: `cd backend && go test ./...`
+
+Kontrak framing: [01-architecture.md](01-architecture.md).
 
 ## Chat/Test di CMS
 

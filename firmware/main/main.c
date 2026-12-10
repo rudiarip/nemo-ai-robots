@@ -188,27 +188,69 @@ static void mic_stream_task(void *arg)
 static void app_loop(void *arg)
 {
     (void)arg;
-    static const char *emotions[] = {
-        "happy", "sad", "surprised", "sleepy", "angry", "love", "suspicious", "dizzy"};
-    int emotion_idx = 0;
     int clock_div = 0;
 
+    /* Sensor reactions (priority: shake > timed love/suspicious > upside sad) */
+    enum {
+        RX_IDLE = 0,
+        RX_DIZZY,
+        RX_ANGRY,
+        RX_LOVE,
+        RX_SUSPICIOUS,
+        RX_SAD
+    };
+    int rx = RX_IDLE;
+    int64_t rx_until = 0;
+    char emotion_before[16] = "happy";
+    bool was_upside = false;
+
+    /* double-tap → love; single tap (after wait) → weather */
+    int64_t tap_ms = 0;
+    bool tap_pending = false;
+
     while (1) {
-        if (touch_was_pressed()) {
-            emotion_idx = (emotion_idx + 1) % 8;
-            oled_set_emotion(emotions[emotion_idx]);
-            ws_client_send_state(oled_get_emotion(), oled_get_display_mode());
-            mark_activity();
-            ESP_LOGI(TAG, "touch short -> emotion %s", emotions[emotion_idx]);
+        if (touch_was_pressed() && rx != RX_DIZZY && rx != RX_ANGRY) {
+            int64_t t = now_ms();
+            if (tap_pending && (t - tap_ms) < 400) {
+                tap_pending = false;
+                snprintf(emotion_before, sizeof(emotion_before), "%s", oled_get_emotion());
+                rx = RX_LOVE;
+                rx_until = t + 3500;
+                oled_set_emotion("love");
+                ws_client_send_state("love", oled_get_display_mode());
+                mark_activity();
+                ESP_LOGI(TAG, "double-tap -> love");
+            } else {
+                tap_pending = true;
+                tap_ms = t;
+            }
+        }
+        if (tap_pending && (now_ms() - tap_ms) >= 400) {
+            tap_pending = false;
+            if (rx == RX_IDLE || rx == RX_SAD) {
+                const char *mode = oled_get_display_mode();
+                if (strcmp(mode, "face") == 0) {
+                    oled_set_display_mode("weather");
+                } else {
+                    oled_set_display_mode("face");
+                }
+                ws_client_send_state(oled_get_emotion(), oled_get_display_mode());
+                mark_activity();
+                ESP_LOGI(TAG, "touch short -> mode %s", oled_get_display_mode());
+            }
         }
 
+        /* long tap: start / stop listening */
         if (touch_long_pressed()) {
+            tap_pending = false;
             if (ws_client_session_active()) {
                 ws_client_session_end();
                 audio_set_capture_enabled(false);
                 oled_set_talking(false);
+                oled_set_display_mode("face");
                 ESP_LOGI(TAG, "touch long -> session_end");
             } else {
+                oled_set_display_mode("face");
                 ws_client_session_start();
                 audio_set_capture_enabled(true);
                 oled_set_emotion("surprised");
@@ -218,18 +260,83 @@ static void app_loop(void *arg)
             mark_activity();
         }
 
-        if (mpu_shake_detected()) {
+        /* pupil look-around from tilt when idle-ish */
+        if ((rx == RX_IDLE || rx == RX_SAD) && mpu_ok()) {
+            float pitch = 0, roll = 0;
+            mpu_get_tilt(&pitch, &roll);
+            oled_set_pupil(roll / 5.0f, pitch / 5.0f);
+        }
+
+        /* shake → dizzy → angry (highest priority) */
+        if (rx == RX_IDLE && mpu_shake_detected()) {
+            snprintf(emotion_before, sizeof(emotion_before), "%s", oled_get_emotion());
+            rx = RX_DIZZY;
+            rx_until = now_ms() + 1500;
             oled_set_emotion("dizzy");
             ws_client_send_state("dizzy", oled_get_display_mode());
             mark_activity();
             ESP_LOGI(TAG, "shake -> dizzy");
+        } else if (rx == RX_DIZZY && now_ms() >= rx_until) {
+            rx = RX_ANGRY;
+            rx_until = now_ms() + 2000;
+            oled_set_emotion("angry");
+            ws_client_send_state("angry", oled_get_display_mode());
+            ESP_LOGI(TAG, "dizzy -> angry");
+        } else if (rx == RX_ANGRY && now_ms() >= rx_until) {
+            rx = RX_IDLE;
+            oled_set_emotion(emotion_before[0] ? emotion_before : "happy");
+            ws_client_send_state(oled_get_emotion(), oled_get_display_mode());
+            ESP_LOGI(TAG, "angry -> restore %s", oled_get_emotion());
         }
 
-        if (!ws_client_online() && (xEventGroupGetBits(s_wifi_eg) & WIFI_OK_BIT)) {
-            /* waiting auth / reconnect — keep suspicious gently */
+        /* gentle sway → suspicious */
+        if (rx == RX_IDLE && mpu_gentle_sway_detected()) {
+            snprintf(emotion_before, sizeof(emotion_before), "%s", oled_get_emotion());
+            rx = RX_SUSPICIOUS;
+            rx_until = now_ms() + 2500;
+            oled_set_emotion("suspicious");
+            ws_client_send_state("suspicious", oled_get_display_mode());
+            mark_activity();
+            ESP_LOGI(TAG, "sway -> suspicious");
+        } else if (rx == RX_SUSPICIOUS && now_ms() >= rx_until) {
+            rx = RX_IDLE;
+            oled_set_emotion(emotion_before[0] ? emotion_before : "happy");
+            ws_client_send_state(oled_get_emotion(), oled_get_display_mode());
         }
 
-        if ((now_ms() - s_last_activity_ms) > NEMO_IDLE_SLEEPY_MS) {
+        /* timed love end */
+        if (rx == RX_LOVE && now_ms() >= rx_until) {
+            rx = RX_IDLE;
+            oled_set_emotion(emotion_before[0] ? emotion_before : "happy");
+            ws_client_send_state(oled_get_emotion(), oled_get_display_mode());
+            ESP_LOGI(TAG, "love -> restore %s", oled_get_emotion());
+        }
+
+        /* upside-down → sad (hold while flipped) */
+        if (mpu_ok() && rx != RX_DIZZY && rx != RX_ANGRY && rx != RX_LOVE) {
+            bool upside = mpu_is_upside_down();
+            if (upside && !was_upside) {
+                if (rx == RX_IDLE || rx == RX_SUSPICIOUS) {
+                    if (rx == RX_IDLE) {
+                        snprintf(emotion_before, sizeof(emotion_before), "%s", oled_get_emotion());
+                    }
+                    rx = RX_SAD;
+                    oled_set_emotion("sad");
+                    ws_client_send_state("sad", oled_get_display_mode());
+                    mark_activity();
+                    ESP_LOGI(TAG, "upside-down -> sad");
+                }
+            } else if (!upside && was_upside && rx == RX_SAD) {
+                rx = RX_IDLE;
+                oled_set_emotion(emotion_before[0] ? emotion_before : "happy");
+                ws_client_send_state(oled_get_emotion(), oled_get_display_mode());
+                ESP_LOGI(TAG, "upright -> restore %s", oled_get_emotion());
+            }
+            was_upside = upside;
+        }
+
+        if (rx == RX_IDLE &&
+            (now_ms() - s_last_activity_ms) > NEMO_IDLE_SLEEPY_MS) {
             if (strcmp(oled_get_emotion(), "sleepy") != 0 && !ws_client_session_active()) {
                 oled_set_emotion("sleepy");
             }
@@ -253,6 +360,11 @@ static void app_loop(void *arg)
     }
 }
 
+static void soft_delay_ms(int ms)
+{
+    vTaskDelay(pdMS_TO_TICKS(ms));
+}
+
 void app_main(void)
 {
     ESP_LOGI(TAG, "Nemo DeskBuddy FULL firmware");
@@ -270,18 +382,35 @@ void app_main(void)
         ESP_ERROR_CHECK(nvs_flash_init());
     }
 
+    /* Soft-start: let USB/3V3 rail settle before loading peripherals (breadboard-friendly) */
+    ESP_LOGI(TAG, "soft-start: rail settle");
+    soft_delay_ms(500);
+
+    ESP_LOGI(TAG, "soft-start: OLED");
+    oled_init();
+    oled_show_boot_splash(); /* WELCOME → animated NEMO (self-timed) */
+    oled_set_emotion("happy");
+    soft_delay_ms(150);
+
+    ESP_LOGI(TAG, "soft-start: MPU");
+    mpu_init();
+    soft_delay_ms(150);
+
+    ESP_LOGI(TAG, "soft-start: touch");
+    touch_init();
+    soft_delay_ms(200);
+
+    ESP_LOGI(TAG, "soft-start: audio (mic then amp)");
+    audio_init();
+    soft_delay_ms(300);
+
     status_led_wifi_wait();
+    ESP_LOGI(TAG, "soft-start: Wi-Fi");
     wifi_init_sta();
     init_sntp();
 
-    oled_init();
-    mpu_init();
-    touch_init();
-    audio_init();
-
     ws_client_set_callbacks(on_emotion, on_mode, on_weather, on_pcm);
 
-    /* Wi-Fi IP first */
     EventBits_t bits =
         xEventGroupWaitBits(s_wifi_eg, WIFI_OK_BIT, pdFALSE, pdTRUE, pdMS_TO_TICKS(30000));
     if (!(bits & WIFI_OK_BIT)) {

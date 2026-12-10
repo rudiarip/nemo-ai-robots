@@ -26,7 +26,7 @@ func Load() Config {
                 AdminPassword:     getenv("ADMIN_PASSWORD", "changeme"),
                 DeviceJWTSecret:   getenv("DEVICE_JWT_SECRET", "dev-device-secret-change-me"),
                 GeminiAPIKey:      os.Getenv("GEMINI_API_KEY"),
-                GeminiModel:       getenv("GEMINI_MODEL", "gemini-2.5-flash-native-audio-preview"),
+                GeminiModel:       getenv("GEMINI_MODEL", "gemini-2.5-flash-native-audio-preview-09-2025"),
                 AppURL:            getenv("APP_URL", "http://localhost:3000"),
                 CORSOrigin:        getenv("CORS_ORIGIN", "http://localhost:3000"),
                 WeatherLat:        getenvFloat("WEATHER_LAT", -6.2),

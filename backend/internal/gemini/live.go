@@ -6,23 +6,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 )
 
 const defaultTextModel = "gemini-3.1-flash-lite"
 
-// LiveClient is a scaffold for Gemini Live (BidiGenerateContent) proxying.
-// Full duplex WS to Google is wired in a follow-up; this package exposes a
-// stable interface the device hub and chat test can call now.
+// LiveClient talks to Gemini: REST text (Chat/Test) and Live voice sessions
+// (see live_session.go).
 type LiveClient struct {
-	APIKey string
-	Model  string
-	HTTP   *http.Client
-	mu     sync.Mutex
+	APIKey  string
+	Model   string
+	LiveURL string // override for tests; empty = Google endpoint
+	HTTP    *http.Client
 }
 
 func New(apiKey, model string) *LiveClient {
@@ -179,18 +176,3 @@ func normalizeEmotion(e string) string {
 	}
 }
 
-// Session represents an active Live voice session (placeholder).
-type Session struct {
-	ID string
-}
-
-func (c *LiveClient) StartSession(ctx context.Context, deviceID string) (*Session, error) {
-	if !c.Enabled() {
-		return nil, fmt.Errorf("GEMINI_API_KEY not configured")
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	log.Printf("gemini: StartSession stub device=%s model=%s", deviceID, c.Model)
-	_ = ctx
-	return &Session{ID: deviceID}, nil
-}

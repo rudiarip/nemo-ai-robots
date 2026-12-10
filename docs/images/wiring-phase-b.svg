@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="860" viewBox="0 0 1400 860">
+  <rect width="1400" height="860" fill="#f7f8fa"/>
+  <text x="700" y="40" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="28" font-weight="700" fill="#111">Nemo Phase B — + MAX98357A + Speaker + MPU6050</text>
+  <text x="700" y="68" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="14" fill="#555">Tambahan di atas Phase A (mic 4/5/6 + OLED 8/9). Power tetap USB. Pin sesuai firmware/main/pins.h</text>
+
+  <!-- Board -->
+  <rect x="520" y="100" width="360" height="480" rx="18" fill="#1a1a1a"/>
+  <rect x="660" y="108" width="80" height="26" rx="6" fill="#c0c4c8"/>
+  <text x="700" y="126" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="12" fill="#222">USB-C</text>
+  <text x="700" y="170" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="14" fill="#9ad" font-weight="700">ESP32-S3 Mini</text>
+
+  <!-- Left silk (Phase A mic, dimmed) -->
+  <g font-family="Consolas, monospace" font-size="15">
+    <text x="505" y="230" text-anchor="end" fill="#888">48</text><circle cx="520" cy="225" r="5" fill="#666"/>
+    <text x="505" y="262" text-anchor="end" fill="#888">TX</text><circle cx="520" cy="257" r="5" fill="#666"/>
+    <text x="505" y="294" text-anchor="end" fill="#888">RX</text><circle cx="520" cy="289" r="5" fill="#666"/>
+    <text x="505" y="326" text-anchor="end" fill="#888">1</text><circle cx="520" cy="321" r="5" fill="#666"/>
+    <text x="505" y="358" text-anchor="end" fill="#888">2</text><circle cx="520" cy="353" r="5" fill="#666"/>
+    <text x="505" y="390" text-anchor="end" fill="#888">3</text><circle cx="520" cy="385" r="5" fill="#666"/>
+    <text x="505" y="422" text-anchor="end" fill="#86efac">4 mic</text><circle cx="520" cy="417" r="6" fill="#86efac"/>
+    <text x="505" y="454" text-anchor="end" fill="#86efac">5 mic</text><circle cx="520" cy="449" r="6" fill="#86efac"/>
+    <text x="505" y="486" text-anchor="end" fill="#86efac">6 mic</text><circle cx="520" cy="481" r="6" fill="#86efac"/>
+    <text x="505" y="518" text-anchor="end" fill="#888">7</text><circle cx="520" cy="513" r="5" fill="#666"/>
+  </g>
+
+  <!-- Right silk -->
+  <g font-family="Consolas, monospace" font-size="15">
+    <circle cx="880" cy="225" r="5" fill="#f59e0b"/><text x="895" y="230" fill="#b45309">BAT</text>
+    <circle cx="880" cy="257" r="8" fill="#ef4444"/><text x="895" y="262" fill="#dc2626" font-weight="700">5V  (amp VIN)</text>
+    <circle cx="880" cy="289" r="8" fill="#111"/><text x="895" y="294" fill="#111" font-weight="700">GND</text>
+    <circle cx="880" cy="321" r="8" fill="#f97316"/><text x="895" y="326" fill="#c2410c" font-weight="700">3V3 (MPU VCC)</text>
+    <circle cx="880" cy="353" r="5" fill="#666"/><text x="895" y="358" fill="#888">13 (touch, nanti)</text>
+    <circle cx="880" cy="385" r="8" fill="#a855f7"/><text x="895" y="390" fill="#7e22ce" font-weight="700">12 → amp DIN</text>
+    <circle cx="880" cy="417" r="8" fill="#a855f7"/><text x="895" y="422" fill="#7e22ce" font-weight="700">11 → amp LRC</text>
+    <circle cx="880" cy="449" r="8" fill="#a855f7"/><text x="895" y="454" fill="#7e22ce" font-weight="700">10 → amp BCLK</text>
+    <circle cx="880" cy="481" r="8" fill="#3b82f6"/><text x="895" y="486" fill="#1d4ed8" font-weight="700">9 → SCL (OLED+MPU)</text>
+    <circle cx="880" cy="513" r="8" fill="#3b82f6"/><text x="895" y="518" fill="#1d4ed8" font-weight="700">8 → SDA (OLED+MPU)</text>
+  </g>
+
+  <!-- MAX98357A card (left) -->
+  <rect x="30" y="610" width="1" height="1" fill="none"/>
+  <rect x="1010" y="220" width="350" height="290" rx="14" fill="#fff" stroke="#a855f7" stroke-width="3"/>
+  <text x="1185" y="255" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="18" font-weight="700" fill="#7e22ce">MAX98357A (amp)</text>
+  <g font-family="Consolas, monospace" font-size="15" fill="#111">
+    <text x="1030" y="290">BCLK → GPIO 10</text>
+    <text x="1030" y="318">LRC  → GPIO 11</text>
+    <text x="1030" y="346">DIN  → GPIO 12</text>
+    <text x="1030" y="374">VIN  → 5V  (pin 5V board)</text>
+    <text x="1030" y="402">GND  → GND</text>
+    <text x="1030" y="430" fill="#555">SD   → kosong (mix L+R)</text>
+    <text x="1030" y="458" fill="#555">GAIN → kosong (9 dB)</text>
+    <text x="1030" y="490" fill="#b91c1c" font-weight="700">SPK+ / SPK- → speaker</text>
+  </g>
+  <line x1="1010" y1="285" x2="887" y2="449" stroke="#a855f7" stroke-width="3"/>
+  <line x1="1010" y1="313" x2="887" y2="417" stroke="#a855f7" stroke-width="3"/>
+  <line x1="1010" y1="341" x2="887" y2="385" stroke="#a855f7" stroke-width="3"/>
+  <line x1="1010" y1="369" x2="887" y2="257" stroke="#ef4444" stroke-width="3"/>
+  <line x1="1010" y1="397" x2="887" y2="289" stroke="#111" stroke-width="3"/>
+
+  <!-- Speaker -->
+  <rect x="1010" y="540" width="350" height="110" rx="14" fill="#fff" stroke="#b91c1c" stroke-width="3"/>
+  <text x="1185" y="572" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="17" font-weight="700" fill="#b91c1c">Speaker 4-8 ohm (3W)</text>
+  <text x="1030" y="604" font-family="Consolas, monospace" font-size="15" fill="#111">kabel 1 → SPK+</text>
+  <text x="1030" y="630" font-family="Consolas, monospace" font-size="15" fill="#111">kabel 2 → SPK-   (JANGAN ke GND)</text>
+
+  <!-- MPU6050 card (left) -->
+  <rect x="30" y="220" width="400" height="290" rx="14" fill="#fff" stroke="#3b82f6" stroke-width="3"/>
+  <text x="230" y="255" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="18" font-weight="700" fill="#1d4ed8">MPU6050 (GY-521)</text>
+  <g font-family="Consolas, monospace" font-size="15" fill="#111">
+    <text x="50" y="290">VCC → 3V3</text>
+    <text x="50" y="318">GND → GND</text>
+    <text x="50" y="346">SCL → GPIO 9  (sama bus OLED)</text>
+    <text x="50" y="374">SDA → GPIO 8  (sama bus OLED)</text>
+    <text x="50" y="402">AD0 → GND  (alamat 0x68)</text>
+    <text x="50" y="430" fill="#555">XDA / XCL → kosong</text>
+    <text x="50" y="458" fill="#555">INT → kosong</text>
+  </g>
+  <text x="50" y="492" font-family="Segoe UI, Arial, sans-serif" font-size="13" fill="#555">SDA/SCL diparalel dengan OLED (3C) — MPU di 0x68.</text>
+
+  <rect x="30" y="540" width="480" height="150" rx="12" fill="#fef2f2" stroke="#ef4444" stroke-width="2"/>
+  <text x="50" y="570" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700" fill="#991b1b">Cek sebelum colok USB</text>
+  <g font-family="Segoe UI, Arial, sans-serif" font-size="13" fill="#7f1d1d">
+    <text x="50" y="596">1. Amp VIN ke 5V (bukan 3V3), GND amp ke GND board</text>
+    <text x="50" y="618">2. SPK+/SPK- hanya ke speaker, jangan ke GND/pin ESP</text>
+    <text x="50" y="640">3. MPU AD0 ke GND; VCC MPU 3V3</text>
+    <text x="50" y="662">4. Semua GND common, kabel I2S pendek</text>
+  </g>
+
+  <text x="700" y="740" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="700" fill="#111">Phase B menambah: GPIO 10, 11, 12 (amp) · 8, 9 dibagi OLED+MPU · 5V · 3V3 · GND</text>
+  <text x="700" y="770" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="13" fill="#666">Belum: touch GPIO 13 (Phase C) · baterai BAT (Phase D)</text>
+</svg>

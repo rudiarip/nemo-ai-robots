@@ -34,6 +34,28 @@ Speaker **belum bunyi** sampai MAX98357 datang.
 
 ![Wiring Phase A — chart](images/wiring-phase-a-have-now.jpg)
 
+![Wiring Phase B — amp + speaker + MPU6050 (SVG)](images/wiring-phase-b.svg)
+
+### Phase B — sambungan (di atas Phase A)
+
+| Modul | Pin modul | Ke board |
+|-------|-----------|----------|
+| MAX98357A | BCLK | GPIO **10** |
+| MAX98357A | LRC | GPIO **11** |
+| MAX98357A | DIN | GPIO **12** |
+| MAX98357A | VIN | **5V** |
+| MAX98357A | GND | GND |
+| MAX98357A | SD / GAIN | dibiarkan kosong |
+| Speaker | kabel 1 / 2 | SPK+ / SPK- (bukan GND) |
+| MPU6050 | VCC | **3V3** |
+| MPU6050 | GND | GND |
+| MPU6050 | SDA | GPIO **8** (paralel OLED) |
+| MPU6050 | SCL | GPIO **9** (paralel OLED) |
+| MPU6050 | AD0 | GND (alamat 0x68) |
+
+Verifikasi serial setelah flash: `MPU6050 OK @0x68` dan `I2S ready`.
+Tes cepat: miringkan robot (pupil ikut), kocok (dizzy lalu angry); suara keluar saat sesi listening.
+
 ![Wiring penuh — chart GPIO pasti](images/wiring-full-complete.jpg)
 
 ## Bill of materials

@@ -18,6 +18,18 @@ static bool s_have_last;
 static int64_t s_last_shake_us;
 static bool s_shake_latched;
 
+/* gravity "up" at rest — learned after first stable samples */
+static float s_up_x, s_up_y, s_up_z;
+static bool s_have_up;
+static int s_up_learn_n;
+static float s_up_acc_x, s_up_acc_y, s_up_acc_z;
+static int s_upside_hold;
+static int64_t s_last_sway_us;
+static float s_last_roll;
+static bool s_have_roll;
+static int s_sway_flips;
+static int64_t s_sway_window_us;
+
 static esp_err_t mpu_write_reg(uint8_t reg, uint8_t val)
 {
     uint8_t buf[2] = {reg, val};
@@ -131,4 +143,118 @@ void mpu_get_tilt(float *pitch_deg, float *roll_deg)
     if (roll_deg) {
         *roll_deg = atan2f(fay, faz) * 57.2958f;
     }
+}
+
+static void mpu_learn_up(float fax, float fay, float faz)
+{
+    if (s_have_up) {
+        return;
+    }
+    float mag = sqrtf(fax * fax + fay * fay + faz * faz);
+    if (mag < 0.75f || mag > 1.35f) {
+        return; /* moving / free-fall — skip */
+    }
+    s_up_acc_x += fax;
+    s_up_acc_y += fay;
+    s_up_acc_z += faz;
+    s_up_learn_n++;
+    if (s_up_learn_n >= 12) {
+        float sx = s_up_acc_x / (float)s_up_learn_n;
+        float sy = s_up_acc_y / (float)s_up_learn_n;
+        float sz = s_up_acc_z / (float)s_up_learn_n;
+        float n = sqrtf(sx * sx + sy * sy + sz * sz);
+        if (n > 0.1f) {
+            s_up_x = sx / n;
+            s_up_y = sy / n;
+            s_up_z = sz / n;
+            s_have_up = true;
+            ESP_LOGI(TAG, "up vector learned (%.2f,%.2f,%.2f)", s_up_x, s_up_y, s_up_z);
+        }
+    }
+}
+
+bool mpu_is_upside_down(void)
+{
+    if (!s_ok) {
+        return false;
+    }
+    int16_t ax, ay, az;
+    if (!mpu_read_accel(&ax, &ay, &az)) {
+        return false;
+    }
+    float fax = ax / 16384.0f;
+    float fay = ay / 16384.0f;
+    float faz = az / 16384.0f;
+    mpu_learn_up(fax, fay, faz);
+    if (!s_have_up) {
+        return false;
+    }
+    float mag = sqrtf(fax * fax + fay * fay + faz * faz);
+    if (mag < 0.55f) {
+        return false;
+    }
+    float nx = fax / mag, ny = fay / mag, nz = faz / mag;
+    float dot = nx * s_up_x + ny * s_up_y + nz * s_up_z;
+    if (dot < -0.55f) {
+        if (s_upside_hold < 8) {
+            s_upside_hold++;
+        }
+    } else if (dot > 0.35f) {
+        s_upside_hold = 0;
+    } else if (s_upside_hold > 0) {
+        s_upside_hold--;
+    }
+    return s_upside_hold >= 6; /* ~300ms at 50ms poll */
+}
+
+bool mpu_gentle_sway_detected(void)
+{
+    if (!s_ok) {
+        return false;
+    }
+    float pitch = 0, roll = 0;
+    mpu_get_tilt(&pitch, &roll);
+    (void)pitch;
+
+    int64_t now = esp_timer_get_time();
+    if (now - s_last_sway_us < 2500000) {
+        return false; /* cooldown after fire */
+    }
+
+    /* ignore near-flat / violent — only mid roll wiggle */
+    if (fabsf(roll) < 18.0f || fabsf(roll) > 70.0f) {
+        if (s_have_roll && ((roll >= 0) != (s_last_roll >= 0)) && fabsf(s_last_roll) > 18.0f) {
+            /* still count a crossing when returning through center */
+        } else {
+            s_last_roll = roll;
+            s_have_roll = true;
+            return false;
+        }
+    }
+
+    if (!s_have_roll) {
+        s_last_roll = roll;
+        s_have_roll = true;
+        s_sway_window_us = now;
+        s_sway_flips = 0;
+        return false;
+    }
+
+    if (now - s_sway_window_us > 1600000) {
+        s_sway_flips = 0;
+        s_sway_window_us = now;
+    }
+
+    bool crossed = (roll >= 0.0f) != (s_last_roll >= 0.0f);
+    float amp = fabsf(roll - s_last_roll);
+    s_last_roll = roll;
+    if (crossed && amp > 22.0f) {
+        s_sway_flips++;
+        if (s_sway_flips >= 3) {
+            s_sway_flips = 0;
+            s_last_sway_us = now;
+            return true;
+        }
+    }
+    return false;
 }

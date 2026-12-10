@@ -7,7 +7,7 @@ Salin root `.env.example` → `.env` (jangan di-commit).
 | Variable | Wajib | Keterangan |
 |----------|-------|------------|
 | `GEMINI_API_KEY` | ya (voice) | dari [Google AI Studio](https://aistudio.google.com/apikey) |
-| `GEMINI_MODEL` | tidak | default `gemini-2.5-flash-native-audio-preview` (sesuaikan docs Google terkini) |
+| `GEMINI_MODEL` | tidak | model **Live** untuk suara, default `gemini-2.5-flash-native-audio-preview-09-2025` (cek nama model terbaru di docs Google; salah nama = sesi suara gagal dengan pesan `models/... not found`) |
 | `ADMIN_PASSWORD` | ya | login CMS |
 | `APP_URL` | ya | URL publik, mis. `https://nemo.example.com` |
 | `DEVICE_JWT_SECRET` | ya | secret random panjang untuk token device |

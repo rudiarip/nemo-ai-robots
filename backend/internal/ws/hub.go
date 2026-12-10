@@ -1,60 +1,124 @@
 package ws
 
 import (
-        "encoding/json"
-        "log"
-        "net/http"
-        "sync"
-        "time"
+	"context"
+	"encoding/json"
+	"log"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
-        "github.com/gorilla/websocket"
-        "github.com/rudiarip/nemo-ai-robots/backend/internal/db"
+	"github.com/gorilla/websocket"
+	"github.com/rudiarip/nemo-ai-robots/backend/internal/db"
+	"github.com/rudiarip/nemo-ai-robots/backend/internal/gemini"
+	"github.com/rudiarip/nemo-ai-robots/backend/internal/weather"
 )
 
 var upgrader = websocket.Upgrader{
-        CheckOrigin: func(r *http.Request) bool { return true },
-        ReadBufferSize:  4096,
-        WriteBufferSize: 4096,
+	CheckOrigin:     func(r *http.Request) bool { return true },
+	ReadBufferSize:  4096,
+	WriteBufferSize: 4096,
+}
+
+const (
+	maxVoiceSession = 10 * time.Minute
+	// Firmware play queue holds 8 messages; send 40 ms frames and never run
+	// more than playLead ahead of real time.
+	playFrameBytes = 1920 // 40 ms @ 24 kHz PCM16 mono
+	playLead       = 250 * time.Millisecond
+	// Mic stays muted briefly after playback so the speaker is not heard as the user.
+	echoTail = 450 * time.Millisecond
+)
+
+type voiceSession struct {
+	gs         *gemini.LiveSession
+	ch         chan []byte
+	cancel     context.CancelFunc
+	speakUntil atomic.Int64 // unix nano; mic muted until then
+}
+
+func (v *voiceSession) micMuted() bool {
+	return len(v.ch) > 0 || time.Now().UnixNano() < v.speakUntil.Load()
+}
+
+type deviceConn struct {
+	id   string
+	conn *websocket.Conn
+	wmu  sync.Mutex // gorilla allows one concurrent writer
+	mu   sync.Mutex // guards vs
+	vs   *voiceSession
+}
+
+func (d *deviceConn) writeJSON(v any) error {
+	d.wmu.Lock()
+	defer d.wmu.Unlock()
+	_ = d.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	return d.conn.WriteJSON(v)
+}
+
+func (d *deviceConn) writeBinary(b []byte) error {
+	d.wmu.Lock()
+	defer d.wmu.Unlock()
+	_ = d.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	return d.conn.WriteMessage(websocket.BinaryMessage, b)
+}
+
+func (d *deviceConn) session() *voiceSession {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.vs
 }
 
 type Hub struct {
-        store   *db.Store
-        mu      sync.RWMutex
-        online  map[string]*websocket.Conn // deviceID -> conn
+	store  *db.Store
+	mu     sync.RWMutex
+	online map[string]*deviceConn // deviceID -> conn
+
+	gemini     *gemini.LiveClient
+	weatherLoc func() (float64, float64)
 }
 
 func NewHub(store *db.Store) *Hub {
-        return &Hub{
-                store:  store,
-                online: make(map[string]*websocket.Conn),
-        }
+	return &Hub{
+		store:  store,
+		online: make(map[string]*deviceConn),
+	}
+}
+
+// EnableVoice turns on Gemini Live voice sessions for devices.
+// weatherLoc returns the lat/lon used by the get_weather tool (may be nil).
+func (h *Hub) EnableVoice(g *gemini.LiveClient, weatherLoc func() (float64, float64)) {
+	h.gemini = g
+	h.weatherLoc = weatherLoc
 }
 
 func (h *Hub) OnlineMap() map[string]bool {
-        h.mu.RLock()
-        defer h.mu.RUnlock()
-        out := make(map[string]bool, len(h.online))
-        for id := range h.online {
-                out[id] = true
-        }
-        return out
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	out := make(map[string]bool, len(h.online))
+	for id := range h.online {
+		out[id] = true
+	}
+	return out
 }
 
 func (h *Hub) IsOnline(id string) bool {
-        h.mu.RLock()
-        defer h.mu.RUnlock()
-        _, ok := h.online[id]
-        return ok
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	_, ok := h.online[id]
+	return ok
 }
 
 func (h *Hub) SendJSON(deviceID string, v any) error {
-        h.mu.RLock()
-        conn := h.online[deviceID]
-        h.mu.RUnlock()
-        if conn == nil {
-                return errOffline
-        }
-        return conn.WriteJSON(v)
+	h.mu.RLock()
+	d := h.online[deviceID]
+	h.mu.RUnlock()
+	if d == nil {
+		return errOffline
+	}
+	return d.writeJSON(v)
 }
 
 var errOffline = &offlineError{}
@@ -63,82 +127,267 @@ type offlineError struct{}
 
 func (e *offlineError) Error() string { return "device offline" }
 
-type envelope struct {
-        Type  string          `json:"type"`
-        Token string          `json:"token,omitempty"`
-        Raw   json.RawMessage `json:"-"`
+func (h *Hub) HandleDevice(w http.ResponseWriter, r *http.Request) {
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Printf("ws upgrade: %v", err)
+		return
+	}
+	defer conn.Close()
+	d := &deviceConn{conn: conn}
+
+	_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+	var authMsg struct {
+		Type  string `json:"type"`
+		Token string `json:"token"`
+	}
+	if err := conn.ReadJSON(&authMsg); err != nil || authMsg.Type != "auth" || authMsg.Token == "" {
+		_ = d.writeJSON(map[string]string{"type": "auth_error", "message": "expected auth"})
+		return
+	}
+	device, err := h.store.FindDeviceByToken(authMsg.Token)
+	if err != nil {
+		_ = d.writeJSON(map[string]string{"type": "auth_error", "message": "invalid token"})
+		return
+	}
+	d.id = device.ID
+	_ = d.writeJSON(map[string]string{"type": "auth_ok", "device_id": device.ID})
+
+	h.mu.Lock()
+	if old := h.online[device.ID]; old != nil {
+		old.endVoice()
+		_ = old.conn.Close()
+	}
+	h.online[device.ID] = d
+	h.mu.Unlock()
+	_ = h.store.TouchDevice(device.ID)
+	log.Printf("device online: %s (%s)", device.Name, device.ID)
+
+	defer func() {
+		d.endVoice()
+		h.mu.Lock()
+		if h.online[device.ID] == d {
+			delete(h.online, device.ID)
+		}
+		h.mu.Unlock()
+		log.Printf("device offline: %s", device.ID)
+	}()
+
+	for {
+		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+		mt, data, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		_ = h.store.TouchDevice(device.ID)
+		if mt == websocket.BinaryMessage {
+			h.forwardMic(d, data)
+			continue
+		}
+		var msg map[string]any
+		if err := json.Unmarshal(data, &msg); err != nil {
+			continue
+		}
+		typ, _ := msg["type"].(string)
+		switch typ {
+		case "heartbeat":
+			_ = d.writeJSON(map[string]string{"type": "heartbeat_ack"})
+		case "state":
+			log.Printf("device %s state: %v", device.ID, msg)
+		case "session_start":
+			h.startVoice(d)
+		case "session_end":
+			d.endVoice()
+			_ = d.writeJSON(map[string]string{"type": "session_end_ack"})
+		default:
+			log.Printf("device %s msg type=%s", device.ID, typ)
+		}
+	}
 }
 
-func (h *Hub) HandleDevice(w http.ResponseWriter, r *http.Request) {
-        conn, err := upgrader.Upgrade(w, r, nil)
-        if err != nil {
-                log.Printf("ws upgrade: %v", err)
-                return
-        }
-        defer conn.Close()
+// forwardMic relays robot PCM16 @16 kHz to Gemini (half-duplex: muted while Nemo speaks).
+func (h *Hub) forwardMic(d *deviceConn, pcm []byte) {
+	vs := d.session()
+	if vs == nil || vs.gs == nil || vs.micMuted() {
+		return
+	}
+	if err := vs.gs.SendAudio(pcm); err != nil {
+		log.Printf("device %s mic->gemini: %v", d.id, err)
+	}
+}
 
-        _ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
-        var authMsg struct {
-                Type  string `json:"type"`
-                Token string `json:"token"`
-        }
-        if err := conn.ReadJSON(&authMsg); err != nil || authMsg.Type != "auth" || authMsg.Token == "" {
-                _ = conn.WriteJSON(map[string]string{"type": "auth_error", "message": "expected auth"})
-                return
-        }
-        device, err := h.store.FindDeviceByToken(authMsg.Token)
-        if err != nil {
-                _ = conn.WriteJSON(map[string]string{"type": "auth_error", "message": "invalid token"})
-                return
-        }
-        _ = conn.WriteJSON(map[string]string{"type": "auth_ok", "device_id": device.ID})
+func (h *Hub) startVoice(d *deviceConn) {
+	d.endVoice()
 
-        h.mu.Lock()
-        if old := h.online[device.ID]; old != nil {
-                _ = old.Close()
-        }
-        h.online[device.ID] = conn
-        h.mu.Unlock()
-        _ = h.store.TouchDevice(device.ID)
-        log.Printf("device online: %s (%s)", device.Name, device.ID)
+	if h.gemini == nil || !h.gemini.Enabled() {
+		_ = d.writeJSON(map[string]string{"type": "error", "message": "GEMINI_API_KEY not configured"})
+		_ = d.writeJSON(map[string]string{"type": "session_end_ack"})
+		return
+	}
 
-        defer func() {
-                h.mu.Lock()
-                if h.online[device.ID] == conn {
-                        delete(h.online, device.ID)
-                }
-                h.mu.Unlock()
-                log.Printf("device offline: %s", device.ID)
-        }()
+	ctx, cancel := context.WithTimeout(context.Background(), maxVoiceSession)
+	vs := &voiceSession{ch: make(chan []byte, 512), cancel: cancel}
 
-        for {
-                _ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
-                mt, data, err := conn.ReadMessage()
-                if err != nil {
-                        return
-                }
-                _ = h.store.TouchDevice(device.ID)
-                if mt == websocket.BinaryMessage {
-                        // PCM audio from device — forward to Gemini Live in later iteration
-                        log.Printf("device %s audio chunk %d bytes", device.ID, len(data))
-                        continue
-                }
-                var msg map[string]any
-                if err := json.Unmarshal(data, &msg); err != nil {
-                        continue
-                }
-                typ, _ := msg["type"].(string)
-                switch typ {
-                case "heartbeat":
-                        _ = conn.WriteJSON(map[string]string{"type": "heartbeat_ack"})
-                case "state":
-                        log.Printf("device %s state: %v", device.ID, msg)
-                case "session_start":
-                        _ = conn.WriteJSON(map[string]string{"type": "session_start_ack"})
-                case "session_end":
-                        _ = conn.WriteJSON(map[string]string{"type": "session_end_ack"})
-                default:
-                        log.Printf("device %s msg type=%s", device.ID, typ)
-                }
-        }
+	handlers := gemini.SessionHandlers{
+		OnAudio: func(pcm []byte) {
+			vs.speakUntil.Store(time.Now().Add(echoTail).UnixNano())
+			select {
+			case vs.ch <- pcm:
+			case <-ctx.Done():
+			}
+		},
+		OnInterrupted: func() {
+			for {
+				select {
+				case <-vs.ch:
+				default:
+					return
+				}
+			}
+		},
+		OnToolCall: func(name string, args map[string]any) map[string]any {
+			return h.handleTool(d, name, args)
+		},
+		OnClose: func(err error) {
+			// Only react if this is still the active session (not user-ended).
+			d.mu.Lock()
+			current := d.vs == vs
+			if current {
+				d.vs = nil
+			}
+			d.mu.Unlock()
+			cancel()
+			if !current {
+				return
+			}
+			if err != nil {
+				log.Printf("device %s gemini live closed: %v", d.id, err)
+				_ = d.writeJSON(map[string]string{"type": "error", "message": "gemini: " + err.Error()})
+			}
+			_ = d.writeJSON(map[string]string{"type": "session_end_ack"})
+		},
+	}
+
+	gs, err := h.gemini.StartSession(ctx, d.id, handlers)
+	if err != nil {
+		cancel()
+		log.Printf("device %s start voice: %v", d.id, err)
+		_ = d.writeJSON(map[string]string{"type": "error", "message": err.Error()})
+		_ = d.writeJSON(map[string]string{"type": "session_end_ack"})
+		return
+	}
+	vs.gs = gs
+
+	d.mu.Lock()
+	d.vs = vs
+	d.mu.Unlock()
+
+	go h.runPacer(ctx, d, vs)
+	go func() {
+		<-ctx.Done() // max duration or explicit end
+		gs.Close()
+	}()
+
+	_ = d.writeJSON(map[string]string{"type": "session_start_ack"})
+}
+
+func (d *deviceConn) endVoice() {
+	d.mu.Lock()
+	vs := d.vs
+	d.vs = nil
+	d.mu.Unlock()
+	if vs == nil {
+		return
+	}
+	vs.cancel()
+	if vs.gs != nil {
+		vs.gs.Close()
+	}
+}
+
+// runPacer sends model audio to the robot in 40 ms frames at ~real-time pace.
+func (h *Hub) runPacer(ctx context.Context, d *deviceConn, vs *voiceSession) {
+	var playEnd time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case chunk := <-vs.ch:
+			for len(chunk) > 0 {
+				n := playFrameBytes
+				if n > len(chunk) {
+					n = len(chunk)
+				}
+				n &^= 1 // keep whole 16-bit samples
+				if n == 0 {
+					break
+				}
+				part := chunk[:n]
+				chunk = chunk[n:]
+
+				now := time.Now()
+				if playEnd.Before(now) {
+					playEnd = now
+				}
+				if ahead := playEnd.Sub(now); ahead > playLead {
+					select {
+					case <-time.After(ahead - playLead):
+					case <-ctx.Done():
+						return
+					}
+				}
+				playEnd = playEnd.Add(time.Duration(n/2) * time.Second / gemini.SpeakerSampleRate)
+				vs.speakUntil.Store(playEnd.Add(echoTail).UnixNano())
+				if err := d.writeBinary(part); err != nil {
+					return
+				}
+			}
+		}
+	}
+}
+
+var validEmotions = map[string]bool{
+	"happy": true, "sad": true, "surprised": true, "sleepy": true,
+	"angry": true, "love": true, "suspicious": true, "dizzy": true,
+}
+
+var validModes = map[string]bool{"face": true, "clock": true, "weather": true}
+
+func (h *Hub) handleTool(d *deviceConn, name string, args map[string]any) map[string]any {
+	switch name {
+	case "set_emotion":
+		e, _ := args["emotion"].(string)
+		e = strings.ToLower(strings.TrimSpace(e))
+		if !validEmotions[e] {
+			return map[string]any{"ok": false, "error": "invalid emotion"}
+		}
+		_ = d.writeJSON(map[string]string{"type": "set_emotion", "emotion": e})
+		return map[string]any{"ok": true, "emotion": e}
+
+	case "set_display_mode":
+		m, _ := args["mode"].(string)
+		m = strings.ToLower(strings.TrimSpace(m))
+		if !validModes[m] {
+			return map[string]any{"ok": false, "error": "invalid mode"}
+		}
+		_ = d.writeJSON(map[string]string{"type": "set_display_mode", "mode": m})
+		return map[string]any{"ok": true, "mode": m}
+
+	case "get_weather":
+		lat, lon := -6.2, 106.8
+		if h.weatherLoc != nil {
+			lat, lon = h.weatherLoc()
+		}
+		res, err := weather.Fetch(lat, lon)
+		if err != nil {
+			return map[string]any{"ok": false, "error": err.Error()}
+		}
+		return map[string]any{
+			"ok":                  true,
+			"temperature_c":       res.TemperatureC,
+			"weather_description": res.WeatherDescription,
+			"wind_speed_kmh":      res.WindSpeedKmh,
+		}
+	}
+	return map[string]any{"ok": false, "error": "unknown tool " + name}
 }

@@ -1,11 +1,15 @@
 #include "oled.h"
 
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "board_i2c.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "pins.h"
 
 static const char *TAG = "oled";
@@ -18,15 +22,16 @@ static char s_mode[16] = "face";
 static char s_weather[32] = "";
 static uint8_t s_fb[128 * 64 / 8];
 
-/* Idle life: blink + bob + mouth */
 static int64_t s_next_blink_us;
 static int64_t s_blink_until_us;
 static bool s_blinking;
-static int s_bob; /* -1,0,1 vertical offset */
-static int s_mouth; /* 0=closed .. 3=open */
+static int s_bob;
+static int s_mouth;
 static int64_t s_next_mouth_us;
-static bool s_talking; /* stronger mouth when voice session */
-static int s_zzz_phase; /* 0..5 floating Zzz when sleepy */
+static bool s_talking;
+static int s_zzz_phase;
+static float s_pupil_x; /* -12..12 px */
+static float s_pupil_y; /* -10..10 px */
 
 static esp_err_t oled_cmd(uint8_t cmd)
 {
@@ -84,15 +89,70 @@ static void fb_hline(int x, int y, int w)
     }
 }
 
-static const uint8_t FONT5x7[][5] = {
+static void fb_vline(int x, int y, int h)
+{
+    for (int i = 0; i < h; i++) {
+        fb_pixel(x, y + i, true);
+    }
+}
+
+static void fb_line(int x0, int y0, int x1, int y1)
+{
+    int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+    int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    for (;;) {
+        fb_pixel(x0, y0, true);
+        if (x0 == x1 && y0 == y1) {
+            break;
+        }
+        int e2 = 2 * err;
+        if (e2 >= dy) {
+            err += dy;
+            x0 += sx;
+        }
+        if (e2 <= dx) {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
+/* 0-9 + ':' then A-Z (5x7 column bits) */
+static const uint8_t FONT5x7_DIGITS[][5] = {
     {0x3E, 0x51, 0x49, 0x45, 0x3E}, {0x00, 0x42, 0x7F, 0x40, 0x00}, {0x42, 0x61, 0x51, 0x49, 0x46},
     {0x21, 0x41, 0x45, 0x4B, 0x31}, {0x18, 0x14, 0x12, 0x7F, 0x10}, {0x27, 0x45, 0x45, 0x45, 0x39},
     {0x3C, 0x4A, 0x49, 0x49, 0x30}, {0x01, 0x71, 0x09, 0x05, 0x03}, {0x36, 0x49, 0x49, 0x49, 0x36},
     {0x06, 0x49, 0x49, 0x29, 0x1E}, {0x00, 0x36, 0x36, 0x00, 0x00},
 };
-
-/* Z 5x7 */
-static const uint8_t FONT_Z[5] = {0x61, 0x51, 0x49, 0x45, 0x43};
+static const uint8_t FONT5x7_AZ[][5] = {
+    {0x7E, 0x11, 0x11, 0x11, 0x7E}, /* A */
+    {0x7F, 0x49, 0x49, 0x49, 0x36}, /* B */
+    {0x3E, 0x41, 0x41, 0x41, 0x22}, /* C */
+    {0x7F, 0x41, 0x41, 0x22, 0x1C}, /* D */
+    {0x7F, 0x49, 0x49, 0x49, 0x41}, /* E */
+    {0x7F, 0x09, 0x09, 0x09, 0x01}, /* F */
+    {0x3E, 0x41, 0x49, 0x49, 0x7A}, /* G */
+    {0x7F, 0x08, 0x08, 0x08, 0x7F}, /* H */
+    {0x00, 0x41, 0x7F, 0x41, 0x00}, /* I */
+    {0x20, 0x40, 0x41, 0x3F, 0x01}, /* J */
+    {0x7F, 0x08, 0x14, 0x22, 0x41}, /* K */
+    {0x7F, 0x40, 0x40, 0x40, 0x40}, /* L */
+    {0x7F, 0x02, 0x0C, 0x02, 0x7F}, /* M */
+    {0x7F, 0x04, 0x08, 0x10, 0x7F}, /* N */
+    {0x3E, 0x41, 0x41, 0x41, 0x3E}, /* O */
+    {0x7F, 0x09, 0x09, 0x09, 0x06}, /* P */
+    {0x3E, 0x41, 0x51, 0x21, 0x5E}, /* Q */
+    {0x7F, 0x09, 0x19, 0x29, 0x46}, /* R */
+    {0x46, 0x49, 0x49, 0x49, 0x31}, /* S */
+    {0x01, 0x01, 0x7F, 0x01, 0x01}, /* T */
+    {0x3F, 0x40, 0x40, 0x40, 0x3F}, /* U */
+    {0x1F, 0x20, 0x40, 0x20, 0x1F}, /* V */
+    {0x3F, 0x40, 0x38, 0x40, 0x3F}, /* W */
+    {0x63, 0x14, 0x08, 0x14, 0x63}, /* X */
+    {0x07, 0x08, 0x70, 0x08, 0x07}, /* Y */
+    {0x61, 0x51, 0x49, 0x45, 0x43}, /* Z */
+};
 
 static void fb_draw_bits(int x, int y, const uint8_t *cols, int scale)
 {
@@ -108,19 +168,23 @@ static void fb_draw_bits(int x, int y, const uint8_t *cols, int scale)
 
 static void fb_glyph(int x, int y, char c, int scale)
 {
-    int idx = -1;
+    if (c == ' ' || c == '\t') {
+        return;
+    }
+    if (c >= 'a' && c <= 'z') {
+        c = (char)(c - 'a' + 'A');
+    }
     if (c >= '0' && c <= '9') {
-        idx = c - '0';
-    } else if (c == ':') {
-        idx = 10;
-    } else if (c == 'Z' || c == 'z') {
-        fb_draw_bits(x, y, FONT_Z, scale);
+        fb_draw_bits(x, y, FONT5x7_DIGITS[c - '0'], scale);
         return;
     }
-    if (idx < 0) {
+    if (c == ':') {
+        fb_draw_bits(x, y, FONT5x7_DIGITS[10], scale);
         return;
     }
-    fb_draw_bits(x, y, FONT5x7[idx], scale);
+    if (c >= 'A' && c <= 'Z') {
+        fb_draw_bits(x, y, FONT5x7_AZ[c - 'A'], scale);
+    }
 }
 
 static void fb_text(int x, int y, const char *s, int scale)
@@ -132,198 +196,383 @@ static void fb_text(int x, int y, const char *s, int scale)
     }
 }
 
+static void fb_text_centered(int y, const char *s, int scale)
+{
+    int n = (int)strlen(s);
+    int w = n * 6 * scale;
+    int x = (128 - w) / 2;
+    if (x < 0) {
+        x = 0;
+    }
+    fb_text(x, y, s, scale);
+}
+
+/* Soft rounded eye (full oval) sized for 128x64 / 0.96" */
+static void draw_round_eye(int ix, int iy, int iw, int ih, float pupil_x, float pupil_y, bool blink)
+{
+    if (blink || ih <= 4) {
+        fb_fill_rect(ix + 2, iy + ih / 2 - 1, iw - 4, 3, true);
+        return;
+    }
+    fb_fill_rect(ix + 3, iy, iw - 6, ih, true);
+    fb_fill_rect(ix, iy + 3, iw, ih - 6, true);
+    fb_fill_rect(ix + 1, iy + 1, iw - 2, ih - 2, true);
+    fb_fill_rect(ix + 2, iy + 2, iw - 4, ih - 4, true);
+
+    int cx = ix + iw / 2;
+    int cy = iy + ih / 2;
+    int pw = (iw * 5) / 12; /* ~42% pupil — still full, not half-lid */
+    int ph = (ih * 5) / 12;
+    if (pw < 8) {
+        pw = 8;
+    }
+    if (ph < 8) {
+        ph = 8;
+    }
+    int px = cx + (int)pupil_x - pw / 2;
+    int py = cy + (int)pupil_y - ph / 2;
+    if (px < ix + 2) {
+        px = ix + 2;
+    }
+    if (py < iy + 2) {
+        py = iy + 2;
+    }
+    if (px + pw > ix + iw - 2) {
+        px = ix + iw - 2 - pw;
+    }
+    if (py + ph > iy + ih - 2) {
+        py = iy + ih - 2 - ph;
+    }
+    fb_fill_rect(px, py, pw, ph, false);
+    fb_fill_rect(px + pw - 3, py + 1, 2, 2, true); /* glint */
+}
+
+static void fb_fill_circle(int cx, int cy, int r, bool on)
+{
+    for (int y = -r; y <= r; y++) {
+        for (int x = -r; x <= r; x++) {
+            if (x * x + y * y <= r * r) {
+                fb_pixel(cx + x, cy + y, on);
+            }
+        }
+    }
+}
+
+static void draw_tear(int x, int y)
+{
+    /* droplet: diamond + tip */
+    fb_pixel(x, y, true);
+    fb_fill_rect(x - 1, y + 1, 3, 2, true);
+    fb_fill_rect(x - 2, y + 3, 5, 3, true);
+    fb_fill_rect(x - 1, y + 6, 3, 2, true);
+    fb_pixel(x, y + 8, true);
+}
+
+/* Animated falling tears from under an eye. phase 0..15 loops. */
+static void draw_falling_tears(int eye_cx, int eye_bottom, int phase, int stagger)
+{
+    int p = (phase + stagger) % 16;
+    /* drip forming at eye */
+    if (p < 3) {
+        fb_fill_rect(eye_cx - 1, eye_bottom, 3, 1 + p, true);
+    }
+    /* main tear falling */
+    int fall = (p < 3) ? 0 : (p - 2) * 2;
+    int ty = eye_bottom + fall;
+    if (ty < 60) {
+        draw_tear(eye_cx, ty);
+    }
+    /* second smaller tear, offset in time */
+    int p2 = (phase + stagger + 8) % 16;
+    if (p2 >= 4) {
+        int fall2 = (p2 - 3) * 2;
+        int ty2 = eye_bottom + 2 + fall2;
+        if (ty2 < 62) {
+            fb_pixel(eye_cx + 3, ty2, true);
+            fb_fill_rect(eye_cx + 2, ty2 + 1, 3, 3, true);
+            fb_pixel(eye_cx + 3, ty2 + 4, true);
+        }
+    }
+}
+
+/* Cute filled heart centered at (cx, cy). size ~ radius of lobes */
+static void draw_heart(int cx, int cy, int size)
+{
+    int r = size / 2;
+    if (r < 3) {
+        r = 3;
+    }
+    fb_fill_circle(cx - r / 2 - 1, cy - r / 3, r, true);
+    fb_fill_circle(cx + r / 2 + 1, cy - r / 3, r, true);
+    for (int row = 0; row <= size + 2; row++) {
+        int half = size + 1 - (row * (size + 1)) / (size + 2);
+        if (half < 1) {
+            half = 1;
+        }
+        fb_hline(cx - half, cy + r / 3 + row - 1, half * 2 + 1);
+    }
+    /* soft glint */
+    fb_pixel(cx - r / 2, cy - r / 2, false);
+    fb_pixel(cx - r / 2 + 1, cy - r / 2, false);
+}
+
+static void draw_blush(int x, int y)
+{
+    fb_hline(x, y, 8);
+    fb_hline(x + 1, y + 1, 6);
+    fb_hline(x + 1, y - 1, 6);
+}
+
+static void draw_dizzy_eye(int cx, int cy, int r, float angle)
+{
+    fb_fill_circle(cx, cy, r, true);
+    int rad = r / 2;
+    int px = cx + (int)(cosf(angle) * (float)rad);
+    int py = cy + (int)(sinf(angle) * (float)rad);
+    fb_fill_circle(px, py, 3, false);
+    fb_fill_circle(cx - (int)(cosf(angle) * (float)rad), cy - (int)(sinf(angle) * (float)rad), 2, false);
+    fb_pixel(px + 1, py - 1, true); /* glint */
+}
+
+static void draw_star(int x, int y)
+{
+    fb_pixel(x, y - 2, true);
+    fb_pixel(x, y + 2, true);
+    fb_pixel(x - 2, y, true);
+    fb_pixel(x + 2, y, true);
+    fb_pixel(x - 1, y - 1, true);
+    fb_pixel(x + 1, y - 1, true);
+    fb_pixel(x - 1, y + 1, true);
+    fb_pixel(x + 1, y + 1, true);
+}
+
+static void draw_angry_mark(int x, int y)
+{
+    fb_fill_rect(x + 2, y, 3, 8, true);
+    fb_fill_rect(x, y + 2, 7, 3, true);
+}
+
 static void draw_zzz(int phase)
 {
-    /* three Z rising diagonally: phase 0..5 */
-    int base_x = 96;
-    int base_y = 36 - phase;
+    int base_x = 102;
+    int base_y = 8 - (phase % 3);
     if (phase >= 0) {
-        fb_glyph(base_x, base_y + 10, 'Z', 1);
+        fb_glyph(base_x, base_y + 14, 'Z', 1);
     }
     if (phase >= 2) {
-        fb_glyph(base_x + 8, base_y + 2, 'Z', 1);
+        fb_glyph(base_x + 6, base_y + 6, 'Z', 1);
     }
     if (phase >= 4) {
-        fb_glyph(base_x + 14, base_y - 6, 'Z', 2);
+        fb_glyph(base_x + 10, base_y, 'Z', 2);
     }
 }
 
-static void draw_snore_mouth(int y, int open)
+static void draw_mouth_nimo(const char *e, int mx, int my, int open, bool talking)
 {
-    /* snore: soft oval opens/closes */
-    if (open <= 0) {
-        fb_hline(56, y, 16);
-    } else if (open == 1) {
-        fb_fill_rect(58, y - 1, 12, 3, true);
-        fb_fill_rect(60, y, 8, 1, false);
-    } else {
-        fb_fill_rect(56, y - 2, 16, 6, true);
-        fb_fill_rect(59, y - 1, 10, 3, false);
+    if (strcmp(e, "dizzy") == 0) {
+        float t = (float)(esp_timer_get_time() / 1000) * 0.03f;
+        for (int i = -8; i <= 8; i++) {
+            int y = my + (int)(sinf(i * 0.8f + t) * 4.0f);
+            fb_pixel(mx + i, y, true);
+        }
+        return;
     }
-}
-
-static void draw_open_eye(int cx, int cy, int r)
-{
-    fb_circle(cx, cy, r, true);
-    /* highlight */
-    fb_fill_rect(cx - r / 2, cy - r / 2, 3, 3, false);
-}
-
-static void draw_closed_eye(int cx, int cy, int w)
-{
-    fb_hline(cx - w / 2, cy, w);
-    fb_hline(cx - w / 2 + 1, cy + 1, w - 2);
-}
-
-static void draw_mouth_happy(int y, int open)
-{
-    /* open 0=smile line, 1=soft arc, 2=oval, 3=wide talk */
-    if (open <= 0) {
-        fb_hline(50, y, 28);
-        fb_pixel(49, y - 1, true);
-        fb_pixel(78, y - 1, true);
-    } else if (open == 1) {
-        fb_hline(52, y, 24);
-        fb_hline(54, y + 1, 20);
-        fb_pixel(51, y - 1, true);
-        fb_pixel(76, y - 1, true);
-    } else if (open == 2) {
-        fb_fill_rect(56, y - 1, 16, 5, true);
-        fb_fill_rect(58, y, 12, 3, false);
-    } else {
-        fb_fill_rect(54, y - 2, 20, 8, true);
-        fb_fill_rect(57, y - 1, 14, 5, false);
+    if (strcmp(e, "angry") == 0) {
+        /* clenched snarl — wide jaw + thick teeth */
+        fb_fill_rect(mx - 14, my - 3, 28, 10, true);
+        fb_fill_rect(mx - 12, my - 1, 24, 6, false);
+        for (int i = -10; i <= 10; i += 4) {
+            fb_vline(mx + i, my - 1, 6);
+        }
+        /* downturned corners */
+        fb_line(mx - 14, my - 2, mx - 10, my + 5);
+        fb_line(mx + 14, my - 2, mx + 10, my + 5);
+        return;
     }
-}
-
-static void draw_mouth_sad(int y, int open)
-{
-    if (open <= 0) {
-        fb_hline(52, y, 24);
-        fb_pixel(51, y + 1, true);
-        fb_pixel(76, y + 1, true);
-    } else {
-        fb_hline(54, y, 20);
-        fb_hline(56, y + 1, 16);
-        fb_fill_rect(60, y + 1, 8, open, true);
+    if (strcmp(e, "love") == 0) {
+        /* sweet wide smile + tiny tongue hint when open */
+        for (int i = -10; i <= 10; i++) {
+            int y = my - (i * i) / 28;
+            fb_pixel(mx + i, y, true);
+            fb_pixel(mx + i, y + 1, true);
+        }
+        if (talking || open >= 1) {
+            fb_fill_rect(mx - 5, my + 1, 10, 3 + open, true);
+            fb_fill_rect(mx - 3, my + 2, 6, 1 + open, false);
+        }
+        return;
     }
-}
-
-static void draw_mouth_for_emotion(const char *e, int y, int open)
-{
-    if (strcmp(e, "sad") == 0) {
-        draw_mouth_sad(y, open);
-    } else if (strcmp(e, "angry") == 0) {
-        if (open <= 0) {
-            fb_hline(50, y, 28);
+    if (strcmp(e, "happy") == 0) {
+        if (talking || open >= 2) {
+            fb_fill_rect(mx - 8, my - 1, 16, 4 + open, true);
+            fb_fill_rect(mx - 6, my, 12, 2 + open, false);
         } else {
-            fb_fill_rect(56, y - 1, 16, 2 + open, true);
-            fb_fill_rect(58, y, 12, open, false);
+            for (int i = -6; i <= 6; i++) {
+                int y = my - (i * i) / 16;
+                fb_pixel(mx + i, y, true);
+            }
         }
-    } else if (strcmp(e, "surprised") == 0 || strcmp(e, "dizzy") == 0) {
-        int rr = 4 + open;
-        fb_circle(64, y, rr, open >= 2);
-        if (open >= 2) {
-            fb_circle(64, y, rr - 2, false);
-        }
-    } else if (strcmp(e, "suspicious") == 0) {
-        fb_hline(58, y, 12 + open * 2);
-        if (open > 0) {
-            fb_fill_rect(60, y, 8, open, true);
-        }
-    } else if (strcmp(e, "sleepy") == 0) {
-        fb_hline(54, y, 20);
-    } else {
-        /* happy / love / default */
-        draw_mouth_happy(y, open);
+        return;
     }
+    if (strcmp(e, "sad") == 0) {
+        for (int i = -6; i <= 6; i++) {
+            int y = my + 2 + (i * i) / 16;
+            fb_pixel(mx + i, y, true);
+        }
+        return;
+    }
+    if (strcmp(e, "surprised") == 0) {
+        fb_circle(mx, my + 1, 3 + (open > 0 ? 1 : 0), false);
+        return;
+    }
+    if (strcmp(e, "sleepy") == 0) {
+        if (open <= 0) {
+            fb_hline(mx - 4, my, 8);
+        } else if (open == 1) {
+            fb_fill_rect(mx - 5, my - 1, 10, 3, true);
+            fb_fill_rect(mx - 3, my, 6, 1, false);
+        } else {
+            fb_fill_rect(mx - 6, my - 2, 12, 5, true);
+            fb_fill_rect(mx - 4, my - 1, 8, 2, false);
+        }
+        return;
+    }
+    if (strcmp(e, "suspicious") == 0) {
+        fb_hline(mx - 4, my, 8 + open);
+        return;
+    }
+    fb_hline(mx - 4, my, 8);
 }
 
 static bool emotion_can_blink(const char *e)
 {
-    return strcmp(e, "sleepy") != 0 && strcmp(e, "dizzy") != 0;
+    return strcmp(e, "sleepy") != 0 && strcmp(e, "dizzy") != 0 && strcmp(e, "angry") != 0;
 }
 
 static void draw_emotion_face(const char *e, bool blink)
 {
-    const int lx = 40, rx = 88;
-    const int ey = 28 + s_bob;
-    const int r = 14;
-    const int mouth_y = 50 + s_bob;
-    const int mouth = s_mouth;
+    /* Layout tuned for SSD1306 128x64 (0.96") — full eyes, room for mouth */
+    const int bob = s_bob;
+    const int eye_w = 30, eye_h = 26;
+    const int left_x = 18, right_x = 80;
+    const int eye_y = 10 + bob;
+    const int mx = 64, my = 50 + bob;
+    float px = s_pupil_x * 0.7f;
+    float py = s_pupil_y * 0.7f;
+
+    if (strcmp(e, "dizzy") == 0) {
+        float ang = (float)(esp_timer_get_time() / 1000) * 0.025f;
+        draw_dizzy_eye(33, 26 + bob, 13, ang);
+        draw_dizzy_eye(95, 26 + bob, 13, ang + 1.0f);
+        int off = (int)((esp_timer_get_time() / 80000) % 4);
+        draw_star(6 - off, 4);
+        draw_star(120 + off, 4);
+        draw_mouth_nimo(e, mx, my, s_mouth, s_talking);
+        return;
+    }
+
+    if (strcmp(e, "angry") == 0) {
+        /* Fierce angled eyes — slanted inward, thick brows, glare */
+        const int aw = 34, ah = 22;
+        const int ly = eye_y + 4;
+        const int lx = 14, rx = 80;
+
+        /* eye whites as hard parallelograms (inner corner lower = glare) */
+        for (int row = 0; row < ah; row++) {
+            int inset_l = row / 3;          /* left eye: top outer → bottom inner */
+            int inset_r = (ah - 1 - row) / 3;
+            fb_hline(lx + inset_l, ly + row, aw - inset_l - (ah - 1 - row) / 4);
+            fb_hline(rx + inset_r, ly + row, aw - inset_r - row / 4);
+        }
+        /* black pupils — small, inward + down (menacing stare) */
+        fb_fill_rect(lx + aw - 16, ly + 8, 10, 10, false);
+        fb_fill_rect(rx + 6, ly + 8, 10, 10, false);
+        fb_pixel(lx + aw - 9, ly + 10, true);
+        fb_pixel(rx + 12, ly + 10, true);
+
+        /* heavy furrowed brows (thick slash) */
+        for (int i = 0; i < 6; i++) {
+            fb_line(lx - 2, ly - 4 + i, lx + aw + 2, ly + 4 + i);
+            fb_line(rx - 2, ly + 4 + i, rx + aw + 2, ly - 4 + i);
+        }
+        /* brow crease between eyes */
+        fb_fill_rect(58, ly - 2, 12, 3, true);
+        fb_line(64, ly + 1, 64, ly + 8);
+
+        /* rage marks */
+        draw_angry_mark(lx - 11, ly - 2);
+        draw_angry_mark(rx + aw - 1, ly - 2);
+        draw_angry_mark(lx - 6, ly + 10);
+        draw_angry_mark(rx + aw + 4, ly + 10);
+
+        draw_mouth_nimo(e, mx, my + 2, s_mouth, s_talking);
+        return;
+    }
 
     if (strcmp(e, "sleepy") == 0) {
-        /* heavy lids + snore mouth + floating Zzz */
-        draw_closed_eye(lx, ey + 1, 22);
-        draw_closed_eye(rx, ey + 1, 22);
-        fb_hline(lx - 9, ey + 3, 18);
-        fb_hline(rx - 9, ey + 3, 18);
-        /* cheek puffs a bit when snoring open */
-        if (mouth >= 2) {
-            fb_circle(lx - 10, mouth_y - 2, 3, true);
-            fb_circle(rx + 10, mouth_y - 2, 3, true);
+        /* soft U lids — intentional sleepy look */
+        int ly = eye_y + 8;
+        for (int i = 0; i < eye_w; i++) {
+            int dip = (i < eye_w / 2) ? (i * 5) / (eye_w / 2) : ((eye_w - 1 - i) * 5) / (eye_w / 2);
+            fb_pixel(left_x + i, ly + dip, true);
+            fb_pixel(left_x + i, ly + dip + 1, true);
+            fb_pixel(right_x + i, ly + dip, true);
+            fb_pixel(right_x + i, ly + dip + 1, true);
         }
-        draw_snore_mouth(mouth_y, mouth > 2 ? 2 : mouth);
+        fb_hline(mx - 3, my, 6);
+        if (s_mouth >= 2) {
+            fb_circle(left_x - 3, my - 2, 2, true);
+            fb_circle(right_x + eye_w + 3, my - 2, 2, true);
+        }
         draw_zzz(s_zzz_phase);
         return;
     }
 
-    if (blink && emotion_can_blink(e)) {
-        draw_closed_eye(lx, ey, 22);
-        draw_closed_eye(rx, ey, 22);
-        draw_mouth_for_emotion(e, mouth_y, mouth);
+    if (strcmp(e, "love") == 0) {
+        /* big heart eyes + blush + tiny floating hearts */
+        int ey = 20 + bob;
+        draw_heart(34, ey, 11);
+        draw_heart(94, ey, 11);
+        draw_blush(8, 40 + bob);
+        draw_blush(112, 40 + bob);
+        /* floating mini-hearts */
+        int phase = (int)((esp_timer_get_time() / 200000) % 4);
+        draw_heart(10, 8 + phase, 4);
+        draw_heart(118, 10 + (3 - phase), 4);
+        draw_heart(64, 4 + (phase % 2), 3);
+        draw_mouth_nimo(e, mx, my - 2, s_mouth, s_talking);
         return;
     }
 
-    if (strcmp(e, "happy") == 0) {
-        draw_open_eye(lx, ey, r);
-        draw_open_eye(rx, ey, r);
-        fb_fill_rect(lx - 6, ey + 4, 12, 3, false);
-        fb_fill_rect(rx - 6, ey + 4, 12, 3, false);
-        draw_mouth_for_emotion(e, mouth_y, mouth);
-    } else if (strcmp(e, "sad") == 0) {
-        draw_open_eye(lx, ey, r);
-        draw_open_eye(rx, ey, r);
-        fb_fill_rect(lx - 5, ey + 2, 10, 6, false);
-        fb_fill_rect(rx - 5, ey + 2, 10, 6, false);
-        draw_mouth_for_emotion(e, mouth_y, mouth);
-    } else if (strcmp(e, "surprised") == 0) {
-        fb_circle(lx, ey, 16, true);
-        fb_circle(rx, ey, 16, true);
-        fb_circle(lx, ey, 5, false);
-        fb_circle(rx, ey, 5, false);
-        draw_mouth_for_emotion(e, mouth_y, mouth >= 1 ? mouth : 2);
-    } else if (strcmp(e, "angry") == 0) {
-        draw_open_eye(lx, ey, r);
-        draw_open_eye(rx, ey, r);
-        fb_hline(lx - 12, ey - 10, 20);
-        fb_hline(rx - 8, ey - 10, 20);
-        fb_fill_rect(lx - 4, ey - 4, 8, 8, false);
-        fb_fill_rect(rx - 4, ey - 4, 8, 8, false);
-        draw_mouth_for_emotion(e, mouth_y, mouth);
-    } else if (strcmp(e, "love") == 0) {
-        fb_fill_rect(lx - 8, ey - 4, 7, 7, true);
-        fb_fill_rect(lx + 1, ey - 4, 7, 7, true);
-        fb_fill_rect(lx - 6, ey + 2, 12, 8, true);
-        fb_fill_rect(rx - 8, ey - 4, 7, 7, true);
-        fb_fill_rect(rx + 1, ey - 4, 7, 7, true);
-        fb_fill_rect(rx - 6, ey + 2, 12, 8, true);
-        draw_mouth_for_emotion(e, mouth_y, mouth);
-    } else if (strcmp(e, "suspicious") == 0) {
-        fb_fill_rect(lx - 12, ey - 4, 24, 8, true);
-        fb_fill_rect(rx - 12, ey - 4, 24, 8, true);
-        fb_fill_rect(lx - 4, ey - 2, 6, 4, false);
-        fb_fill_rect(rx + 2, ey - 2, 6, 4, false);
-        draw_mouth_for_emotion(e, mouth_y, mouth);
-    } else { /* dizzy */
-        fb_circle(lx, ey, r, false);
-        fb_circle(rx, ey, r, false);
-        fb_circle(lx, ey, 4, true);
-        fb_circle(rx, ey, 4, true);
-        fb_hline(lx - 6, ey - 10, 12);
-        fb_hline(rx - 6, ey - 10, 12);
-        draw_mouth_for_emotion(e, mouth_y, mouth);
+    /* happy / sad / surprised / suspicious — full round eyes */
+    int h = eye_h;
+    if (strcmp(e, "surprised") == 0) {
+        h = 28;
     }
+    draw_round_eye(left_x, eye_y, eye_w, h, px, py, blink);
+    draw_round_eye(right_x, eye_y, eye_w, h, px, py, blink);
+
+    if (!blink) {
+        if (strcmp(e, "sad") == 0) {
+            /* soft brow tilt only — keep eyes full */
+            for (int i = 0; i < 3; i++) {
+                fb_line(left_x + 2, eye_y - 2 + i, left_x + eye_w - 2, eye_y + 2 + i);
+                fb_line(right_x + 2, eye_y + 2 + i, right_x + eye_w - 2, eye_y - 2 + i);
+            }
+            int phase = (int)((esp_timer_get_time() / 120000) % 16);
+            draw_falling_tears(left_x + eye_w / 2, eye_y + h + 1, phase, 0);
+            draw_falling_tears(right_x + eye_w / 2, eye_y + h + 2, phase, 5);
+        } else if (strcmp(e, "suspicious") == 0) {
+            /* thin brow, eyes stay full */
+            for (int i = 0; i < 2; i++) {
+                fb_line(left_x + 2, eye_y - 1 + i, left_x + eye_w - 2, eye_y + 2 + i);
+                fb_line(right_x + 2, eye_y + 2 + i, right_x + eye_w - 2, eye_y - 1 + i);
+            }
+        }
+        /* happy: full eyes — smile is mouth only, no half-lid crop */
+    }
+
+    draw_mouth_nimo(e, mx, my, s_mouth, s_talking);
 }
 
 static void draw_clock_big(void)
@@ -337,16 +586,27 @@ static void draw_clock_big(void)
 
 static void draw_weather(void)
 {
-    fb_text(8, 8, s_clock, 2);
+    /* tap-mode info screen: big clock + weather bars */
+    int len = (int)strlen(s_clock);
+    int scale = 2;
+    int w = len * 6 * scale;
+    int x = (128 - w) / 2;
+    fb_text(x < 0 ? 0 : x, 10, s_clock, scale);
     if (s_weather[0]) {
         int n = (int)strlen(s_weather);
-        if (n > 20) {
-            n = 20;
+        if (n > 18) {
+            n = 18;
+        }
+        int bar_w = n > 0 ? (112 / n) : 4;
+        if (bar_w < 3) {
+            bar_w = 3;
         }
         for (int i = 0; i < n; i++) {
-            fb_fill_rect(8 + i * 6, 40, 4, (s_weather[i] % 7) + 4, true);
+            int h = 6 + (s_weather[i] % 10);
+            fb_fill_rect(8 + i * bar_w, 52 - h, bar_w - 1, h, true);
         }
-        fb_text(8, 52, "--C", 2);
+    } else {
+        fb_hline(40, 48, 48);
     }
 }
 
@@ -379,7 +639,6 @@ static void oled_render(void)
         draw_weather();
     } else {
         draw_emotion_face(s_emotion, s_blinking);
-        fb_text(2, 0, s_clock, 1);
     }
     oled_flush();
     s_dirty = false;
@@ -387,7 +646,6 @@ static void oled_render(void)
 
 static void schedule_next_blink(int64_t now)
 {
-    /* 2.2s .. 5.5s between blinks */
     int span = 2200 + (int)((now / 1000) % 3300);
     s_next_blink_us = now + (int64_t)span * 1000;
 }
@@ -399,30 +657,122 @@ void oled_init(void)
         return;
     }
     if (board_i2c_add_device(OLED_I2C_ADDR, &s_dev) != ESP_OK) {
-        ESP_LOGW(TAG, "add device failed");
         return;
     }
-
     const uint8_t init[] = {
         0xAE, 0xD5, 0x80, 0xA8, 0x3F, 0xD3, 0x00, 0x40, 0x8D, 0x14, 0x20, 0x00,
         0xA1, 0xC8, 0xDA, 0x12, 0x81, 0xCF, 0xD9, 0xF1, 0xDB, 0x40, 0xA4, 0xA6, 0xAF,
     };
     for (size_t i = 0; i < sizeof(init); i++) {
         if (oled_cmd(init[i]) != ESP_OK) {
-            ESP_LOGW(TAG, "SSD1306 not found @0x%02X — continuing without display", OLED_I2C_ADDR);
+            ESP_LOGW(TAG, "SSD1306 not found");
             return;
         }
     }
     s_ok = true;
-    s_blinking = false;
-    s_mouth = 0;
-    s_talking = false;
     int64_t now = esp_timer_get_time();
     schedule_next_blink(now);
     s_next_mouth_us = now + 400000;
-    ESP_LOGI(TAG, "SSD1306 OK @0x%02X (blink+mouth idle on)", OLED_I2C_ADDR);
+    ESP_LOGI(TAG, "OLED NIMO-style faces ready");
     s_dirty = true;
-    oled_render();
+}
+
+static void splash_delay(int ms)
+{
+    vTaskDelay(pdMS_TO_TICKS(ms));
+}
+
+static void splash_draw_nemo_at(int x, int y, int scale)
+{
+    fb_text(x, y, "NEMO", scale);
+}
+
+void oled_show_boot_splash(void)
+{
+    if (!s_ok) {
+        return;
+    }
+    ESP_LOGI(TAG, "boot splash: WELCOME then animated NEMO");
+
+    /* Phase 1 — WELCOME alone (typewriter) */
+    const char *welcome = "WELCOME";
+    char buf[12];
+    memset(buf, 0, sizeof(buf));
+    for (int i = 0; welcome[i]; i++) {
+        buf[i] = welcome[i];
+        fb_clear();
+        fb_text_centered(26, buf, 2);
+        oled_flush();
+        splash_delay(90);
+    }
+    splash_delay(700);
+
+    /* wipe WELCOME away */
+    for (int wipe = 0; wipe < 64; wipe += 4) {
+        fb_fill_rect(0, wipe, 128, 4, false);
+        oled_flush();
+        splash_delay(16);
+    }
+
+    /* Phase 2 — NEMO slides in with speed lines */
+    const int scale = 3;
+    const int tw = 4 * 6 * scale;
+    const int ty = 22;
+    const int target_x = (128 - tw) / 2;
+
+    for (int step = 0; step <= 20; step++) {
+        float t = (float)step / 20.0f;
+        float ease = 1.0f - (1.0f - t) * (1.0f - t);
+        int x = 128 - (int)(ease * (float)(128 - target_x));
+        fb_clear();
+        if (step > 3 && step < 18) {
+            splash_draw_nemo_at(x + 12, ty, scale); /* ghost trail */
+        }
+        splash_draw_nemo_at(x, ty, scale);
+        for (int s = 0; s < 3; s++) {
+            fb_hline(x - 20 - s * 8, ty + 5 + s * 5, 12 + s * 2);
+        }
+        oled_flush();
+        splash_delay(28);
+    }
+
+    /* bounce settle */
+    const int bounces[] = {5, -3, 2, -1, 0};
+    for (size_t i = 0; i < sizeof(bounces) / sizeof(bounces[0]); i++) {
+        fb_clear();
+        splash_draw_nemo_at(target_x, ty + bounces[i], scale);
+        oled_flush();
+        splash_delay(55);
+    }
+
+    /* sparkle pulse */
+    for (int pulse = 0; pulse < 3; pulse++) {
+        fb_clear();
+        splash_draw_nemo_at(target_x, ty, scale);
+        int ox = (pulse * 7) % 11;
+        draw_star(target_x - 6 + ox, ty - 4);
+        draw_star(target_x + tw + 2 - ox, ty + 4);
+        draw_star(64, ty + 26 + (pulse % 2));
+        oled_flush();
+        splash_delay(120);
+        fb_clear();
+        splash_draw_nemo_at(target_x, ty, scale);
+        oled_flush();
+        splash_delay(80);
+    }
+
+    /* final hold */
+    fb_clear();
+    splash_draw_nemo_at(target_x, ty, scale);
+    for (int i = -8; i <= 8; i++) {
+        int y = 56 - (i * i) / 20;
+        fb_pixel(64 + i, y, true);
+        fb_pixel(64 + i, y + 1, true);
+    }
+    oled_flush();
+    splash_delay(900);
+
+    s_dirty = false;
 }
 
 void oled_set_emotion(const char *emotion)
@@ -432,9 +782,11 @@ void oled_set_emotion(const char *emotion)
     }
     snprintf(s_emotion, sizeof(s_emotion), "%s", emotion);
     s_blinking = false;
-    if (strcmp(s_mode, "face") == 0) {
-        s_dirty = true;
+    /* Always show face when emotion changes — otherwise weather/clock hides it */
+    if (strcmp(s_mode, "face") != 0) {
+        snprintf(s_mode, sizeof(s_mode), "%s", "face");
     }
+    s_dirty = true;
     ESP_LOGI(TAG, "emotion -> %s", s_emotion);
 }
 
@@ -457,7 +809,6 @@ void oled_set_display_mode(const char *mode)
     }
     snprintf(s_mode, sizeof(s_mode), "%s", mode);
     s_dirty = true;
-    ESP_LOGI(TAG, "mode -> %s", s_mode);
 }
 
 void oled_set_weather_line(const char *line)
@@ -480,71 +831,97 @@ void oled_set_talking(bool on)
     }
 }
 
+void oled_set_pupil(float x, float y)
+{
+    /* map roughly like NIMO ±12 / ±10 */
+    if (x < -12) {
+        x = -12;
+    }
+    if (x > 12) {
+        x = 12;
+    }
+    if (y < -10) {
+        y = -10;
+    }
+    if (y > 10) {
+        y = 10;
+    }
+    if (fabsf(x - s_pupil_x) > 0.4f || fabsf(y - s_pupil_y) > 0.4f) {
+        s_pupil_x = x;
+        s_pupil_y = y;
+        s_dirty = true;
+    }
+}
+
 void oled_tick(void)
 {
     if (!s_ok) {
         return;
     }
-
-    if (strcmp(s_mode, "face") == 0) {
-        int64_t now = esp_timer_get_time();
-
-        bool sleepy = strcmp(s_emotion, "sleepy") == 0;
-
-        /* bob: slower when awake, snore-heave when sleepy */
-        static int64_t next_bob;
-        if (now >= next_bob) {
-            s_bob = (s_bob == 0) ? 1 : (s_bob == 1 ? -1 : 0);
-            next_bob = now + (sleepy ? 700000 : 1200000);
-            s_dirty = true;
+    if (strcmp(s_mode, "face") != 0) {
+        if (s_dirty) {
+            oled_render();
         }
+        return;
+    }
 
-        /* mouth + Zzz */
-        if (now >= s_next_mouth_us) {
-            if (sleepy) {
-                /* snore cycle 0→1→2→1→0 + rising Zzz */
-                static int snore_dir = 1;
-                s_mouth += snore_dir;
-                if (s_mouth >= 2) {
-                    s_mouth = 2;
-                    snore_dir = -1;
-                } else if (s_mouth <= 0) {
-                    s_mouth = 0;
-                    snore_dir = 1;
-                }
-                s_zzz_phase = (s_zzz_phase + 1) % 6;
-                s_next_mouth_us = now + 350000;
-            } else if (s_talking) {
-                s_mouth = (s_mouth % 3) + 1;
-                s_next_mouth_us = now + 120000;
-            } else {
-                static int dir = 1;
-                s_mouth += dir;
-                if (s_mouth >= 2) {
-                    s_mouth = 2;
-                    dir = -1;
-                } else if (s_mouth <= 0) {
-                    s_mouth = 0;
-                    dir = 1;
-                }
-                s_next_mouth_us = now + 280000;
+    int64_t now = esp_timer_get_time();
+    bool sleepy = strcmp(s_emotion, "sleepy") == 0;
+    bool dizzy = strcmp(s_emotion, "dizzy") == 0;
+    bool love = strcmp(s_emotion, "love") == 0;
+    bool sad = strcmp(s_emotion, "sad") == 0;
+
+    static int64_t next_bob;
+    if (now >= next_bob) {
+        s_bob = (s_bob == 0) ? 1 : (s_bob == 1 ? -1 : 0);
+        next_bob = now + (sleepy || dizzy || love || sad ? 500000 : 1200000);
+        s_dirty = true;
+    }
+
+    if (dizzy || love || sad) {
+        s_dirty = true; /* spin / hearts / falling tears */
+    }
+
+    if (now >= s_next_mouth_us) {
+        if (sleepy) {
+            static int snore_dir = 1;
+            s_mouth += snore_dir;
+            if (s_mouth >= 2) {
+                s_mouth = 2;
+                snore_dir = -1;
+            } else if (s_mouth <= 0) {
+                s_mouth = 0;
+                snore_dir = 1;
             }
-            s_dirty = true;
+            s_zzz_phase = (s_zzz_phase + 1) % 6;
+            s_next_mouth_us = now + 350000;
+        } else if (s_talking) {
+            s_mouth = (s_mouth % 3) + 1;
+            s_next_mouth_us = now + 120000;
+        } else {
+            static int dir = 1;
+            s_mouth += dir;
+            if (s_mouth >= 2) {
+                s_mouth = 2;
+                dir = -1;
+            } else if (s_mouth <= 0) {
+                s_mouth = 0;
+                dir = 1;
+            }
+            s_next_mouth_us = now + 280000;
         }
+        s_dirty = true;
+    }
 
-        if (emotion_can_blink(s_emotion)) {
-            if (!s_blinking && now >= s_next_blink_us) {
-                s_blinking = true;
-                s_blink_until_us = now + 140000;
-                s_dirty = true;
-            } else if (s_blinking && now >= s_blink_until_us) {
-                s_blinking = false;
-                schedule_next_blink(now);
-                if ((now / 1000) % 5 == 0) {
-                    s_next_blink_us = now + 280000;
-                }
-                s_dirty = true;
-            }
+    if (emotion_can_blink(s_emotion)) {
+        if (!s_blinking && now >= s_next_blink_us) {
+            s_blinking = true;
+            s_blink_until_us = now + 140000;
+            s_dirty = true;
+        } else if (s_blinking && now >= s_blink_until_us) {
+            s_blinking = false;
+            schedule_next_blink(now);
+            s_dirty = true;
         }
     }
 

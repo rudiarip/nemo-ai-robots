@@ -3,8 +3,9 @@ package main
 import (
         "log"
         "net/http"
-        "os"
-        "path/filepath"
+	"os"
+	"path/filepath"
+	"strconv"
 
         "github.com/rudiarip/nemo-ai-robots/backend/internal/api"
         "github.com/rudiarip/nemo-ai-robots/backend/internal/config"
@@ -24,9 +25,23 @@ func main() {
         }
         defer store.Close()
 
-        hub := ws.NewHub(store)
-        g := gemini.New(cfg.GeminiAPIKey, cfg.GeminiModel)
-        srv := api.New(cfg, store, hub, g)
+	hub := ws.NewHub(store)
+	g := gemini.New(cfg.GeminiAPIKey, cfg.GeminiModel)
+	hub.EnableVoice(g, func() (float64, float64) {
+		lat, lon := cfg.WeatherLat, cfg.WeatherLon
+		if v := store.GetSetting("weather_lat", ""); v != "" {
+			if f, err := strconv.ParseFloat(v, 64); err == nil {
+				lat = f
+			}
+		}
+		if v := store.GetSetting("weather_lon", ""); v != "" {
+			if f, err := strconv.ParseFloat(v, 64); err == nil {
+				lon = f
+			}
+		}
+		return lat, lon
+	})
+	srv := api.New(cfg, store, hub, g)
 
         log.Printf("nemo api listening on %s (gemini=%v)", cfg.HTTPAddr, g.Enabled())
         if err := http.ListenAndServe(cfg.HTTPAddr, srv.Handler()); err != nil {
