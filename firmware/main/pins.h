@@ -8,6 +8,9 @@
 #define PIN_I2C_SDA           8
 #define PIN_I2C_SCL           9
 
+#define PIN_MPU_I2C_SDA       1
+#define PIN_MPU_I2C_SCL       2
+
 #define PIN_I2S_MIC_WS        4
 #define PIN_I2S_MIC_SCK       5
 #define PIN_I2S_MIC_SD        6

@@ -19,7 +19,8 @@ Speaker **belum bunyi** sampai MAX98357 datang.
 
 | Modul | Signal | GPIO | Catatan board |
 |-------|--------|------|---------------|
-| OLED + MPU6050 | SDA / SCL | **8 / 9** | kanan, bawah |
+| OLED | SDA / SCL | **8 / 9** | kanan, bawah (I2C0) |
+| MPU6050 | SDA / SCL | **1 / 2** | kiri, atas (I2C1 terpisah) |
 | INMP441 | WS / SCK / SD | **4 / 5 / 6** | kiri |
 | MAX98357 | BCLK / LRC / DIN | **10 / 11 / 12** | kanan (bukan 15–17) |
 | TTP223 | OUT | **13** | kanan (bukan 18) |
@@ -49,8 +50,8 @@ Speaker **belum bunyi** sampai MAX98357 datang.
 | Speaker | kabel 1 / 2 | SPK+ / SPK- (bukan GND) |
 | MPU6050 | VCC | **3V3** |
 | MPU6050 | GND | GND |
-| MPU6050 | SDA | GPIO **8** (paralel OLED) |
-| MPU6050 | SCL | GPIO **9** (paralel OLED) |
+| MPU6050 | SDA | GPIO **1** (I2C1 terpisah) |
+| MPU6050 | SCL | GPIO **2** (I2C1 terpisah) |
 | MPU6050 | AD0 | GND (alamat 0x68) |
 
 Verifikasi serial setelah flash: `MPU6050 OK @0x68` dan `I2S ready`.
@@ -84,8 +85,10 @@ Tes cepat: miringkan robot (pupil ikut), kocok (dizzy lalu angry); suara keluar 
 
 | Function | GPIO |
 |----------|------|
-| I2C SDA (OLED + MPU6050) | 8 |
-| I2C SCL | 9 |
+| I2C0 SDA (OLED) | 8 |
+| I2C0 SCL (OLED) | 9 |
+| I2C1 SDA (MPU6050) | 1 |
+| I2C1 SCL (MPU6050) | 2 |
 | I2S Mic WS (LRCL) | 4 |
 | I2S Mic SCK (BCLK) | 5 |
 | I2S Mic SD (DOUT) | 6 |

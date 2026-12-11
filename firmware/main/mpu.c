@@ -43,11 +43,11 @@ static esp_err_t mpu_read_regs(uint8_t reg, uint8_t *out, size_t len)
 
 void mpu_init(void)
 {
-    if (board_i2c_init() != ESP_OK) {
-        ESP_LOGW(TAG, "I2C missing — MPU disabled");
+    if (board_i2c_mpu_init() != ESP_OK) {
+        ESP_LOGW(TAG, "MPU I2C missing — MPU disabled");
         return;
     }
-    if (board_i2c_add_device(MPU6050_I2C_ADDR, &s_dev) != ESP_OK) {
+    if (board_i2c_mpu_add_device(MPU6050_I2C_ADDR, &s_dev) != ESP_OK) {
         return;
     }
 
