@@ -782,7 +782,7 @@ static void draw_weather(void)
     /* temperature with one decimal: "25" big, ".7" smaller (e.g. 25.7 C) */
     int t10 = (int)lroundf(s_wx_temp * 10.0f);
     int a10 = t10 < 0 ? -t10 : t10;
-    char tb[8];
+    char tb[16];
     snprintf(tb, sizeof(tb), "%s%d", t10 < 0 ? "-" : "", a10 / 10);
     int len = (int)strlen(tb);
     const int x0 = 46;
@@ -790,7 +790,7 @@ static void draw_weather(void)
     int dx = x0 + len * 18;
     int csc = 3;
     if (len <= 2) { /* room for the decimal part */
-        char fr[4];
+        char fr[8];
         snprintf(fr, sizeof(fr), ".%d", a10 % 10);
         fb_text(dx, 31, fr, 2); /* bottom-aligned with the big digits */
         dx += 22;
@@ -800,7 +800,7 @@ static void draw_weather(void)
     fb_text(dx + 7, 24, "C", csc);
 
     fb_text(46, 48, weather_desc(s_wx_code), 1);
-    char wb[16];
+    char wb[24];
     snprintf(wb, sizeof(wb), "%d KM/H", (int)lroundf(s_wx_wind));
     fb_text(46, 57, wb, 1);
 }

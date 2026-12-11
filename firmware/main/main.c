@@ -169,7 +169,7 @@ static void update_clock_from_sntp(void)
     static const char *const wd[] = {"MIN", "SEN", "SEL", "RAB", "KAM", "JUM", "SAB"};
     static const char *const mo[] = {"JAN", "FEB", "MAR", "APR", "MEI", "JUN",
                                      "JUL", "AGU", "SEP", "OKT", "NOV", "DES"};
-    char date[16];
+    char date[32];
     snprintf(date, sizeof(date), "%s %d %s", wd[t.tm_wday % 7], t.tm_mday, mo[t.tm_mon % 12]);
     oled_set_date(date);
 }
