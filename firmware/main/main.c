@@ -390,6 +390,7 @@ static void app_loop(void *arg)
 
         /* Voice face ritual: respect THINK/SETTLE from hub; local playback as backup. */
         if (ws_client_session_active()) {
+            mark_activity(); /* keep idle-sleepy timer reset while voice session is active */
             oled_voice_state_t vs = oled_get_voice_state();
             if (audio_playback_active()) {
                 if (vs != OLED_VOICE_SPEAK) {

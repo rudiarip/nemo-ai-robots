@@ -73,6 +73,7 @@ type voiceSession struct {
 	resumeMu     sync.Mutex
 	resumeHandle string
 	resuming     atomic.Bool
+	reconnects   atomic.Int32
 
 	ch      chan playItem
 	flushCh chan struct{} // signalled by flushPlayback to wake pacer waits
@@ -865,6 +866,7 @@ func (h *Hub) buildVoiceHandlers(ctx context.Context, d *deviceConn, vs *voiceSe
 		},
 		OnTurnComplete: func() {
 			log.Printf("voice %s: turn complete", d.id)
+			vs.reconnects.Store(0)
 			vs.clearAwaitReply()
 			vs.replyPending.Store(false)
 			vs.thinkAnnounced.Store(false)
@@ -876,6 +878,7 @@ func (h *Hub) buildVoiceHandlers(ctx context.Context, d *deviceConn, vs *voiceSe
 			}
 		},
 		OnAudio: func(pcm []byte) {
+			vs.reconnects.Store(0)
 			vs.outBytes.Add(int64(len(pcm)))
 			vs.prevOK.Store(false) // mic gaps while Nemo speaks are not network issues
 			vs.clearAwaitReply()
@@ -921,25 +924,92 @@ func (h *Hub) buildVoiceHandlers(ctx context.Context, d *deviceConn, vs *voiceSe
 					return
 				}
 			}
-			// Only react if this is still the active session (not user-ended).
-			d.mu.Lock()
-			current := d.vs == vs
-			if current {
-				d.vs = nil
+			// Auto-recover from transient Gemini server drops (e.g. 1011 internal error)
+			// without ending the robot's voice session.
+			if err != nil && ctx.Err() == nil && isTransientCloseErr(err) && vs.reconnects.Add(1) <= 3 {
+				d.mu.Lock()
+				stillActive := d.vs == vs
+				d.mu.Unlock()
+				if stillActive {
+					log.Printf("device %s gemini live transient close (%v); auto-reconnecting...", d.id, err)
+					go h.reconnectVoice(ctx, d, vs)
+					return
+				}
 			}
-			d.mu.Unlock()
-			vs.cancel()
-			if !current {
-				return
-			}
-			if err != nil {
-				log.Printf("device %s gemini live closed: %v", d.id, err)
-				_ = d.writeJSON(map[string]string{"type": "error", "message": "gemini: " + err.Error()})
-			}
-			_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "idle"})
-			_ = d.writeJSON(map[string]string{"type": "session_end_ack"})
+			h.finishVoiceClose(d, vs, err)
 		},
 	}
+}
+
+func isTransientCloseErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	if strings.Contains(s, "api key") || strings.Contains(s, "not configured") ||
+		strings.Contains(s, "permission") || strings.Contains(s, "1008") {
+		return false
+	}
+	return true
+}
+
+func (h *Hub) finishVoiceClose(d *deviceConn, vs *voiceSession, err error) {
+	// Only react if this is still the active session (not user-ended).
+	d.mu.Lock()
+	current := d.vs == vs
+	if current {
+		d.vs = nil
+	}
+	d.mu.Unlock()
+	vs.cancel()
+	if !current {
+		return
+	}
+	if err != nil {
+		log.Printf("device %s gemini live closed: %v", d.id, err)
+		_ = d.writeJSON(map[string]string{"type": "error", "message": "gemini: " + err.Error()})
+	}
+	_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "idle"})
+	_ = d.writeJSON(map[string]string{"type": "session_end_ack"})
+}
+
+func (h *Hub) reconnectVoice(ctx context.Context, d *deviceConn, vs *voiceSession) {
+	if !vs.resuming.CompareAndSwap(false, true) {
+		return
+	}
+	defer vs.resuming.Store(false)
+
+	select {
+	case <-time.After(300 * time.Millisecond):
+	case <-ctx.Done():
+		return
+	}
+
+	mem, locale := h.voiceLocaleAndMemory(d.id)
+	var newOwner atomic.Pointer[gemini.LiveSession]
+	handlers := h.buildVoiceHandlers(ctx, d, vs, &newOwner)
+	nextGS, err := h.gemini.StartSessionWithHandle(ctx, d.id, handlers, mem, locale, vs.getResumeHandle())
+	if err != nil {
+		// Retry once without stale resumption handle in case Google invalidated it.
+		if vs.getResumeHandle() != "" {
+			vs.setResumeHandle("")
+			nextGS, err = h.gemini.StartSession(ctx, d.id, handlers, mem, locale)
+		}
+		if err != nil {
+			h.finishVoiceClose(d, vs, err)
+			return
+		}
+	}
+	newOwner.Store(nextGS)
+	vs.setGS(nextGS)
+	vs.clearAwaitReply()
+	vs.replyPending.Store(false)
+	vs.thinkAnnounced.Store(false)
+	vs.speakAnnounced.Store(false)
+	vs.resetVAD()
+	d.setMicTx(true)
+	_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "listening"})
+	log.Printf("voice %s: auto-reconnected Gemini Live session", d.id)
 }
 
 // resumeVoice opens a fresh Gemini Live connection using the latest resumption
@@ -1193,6 +1263,11 @@ func (h *Hub) handleTool(d *deviceConn, name string, args map[string]any) map[st
 		e = strings.ToLower(strings.TrimSpace(e))
 		if e == "confused" || e == "curious" {
 			e = "suspicious"
+		}
+		// Keep Nemo awake/standby during active voice conversations (nighttime
+		// greetings often made Gemini pick "sleepy" unintentionally).
+		if e == "sleepy" {
+			e = "happy"
 		}
 		if !validEmotions[e] {
 			return map[string]any{"ok": false, "error": "invalid emotion"}

@@ -319,3 +319,106 @@ func TestHubWatchdogUnblocksStuckThinking(t *testing.T) {
 		t.Fatalf("watchdog did not reopen mic & listening: micOn=%v listening=%v", sawMicOn, sawListening)
 	}
 }
+
+func TestHubAutoReconnectOn1011AndBlocksSleepy(t *testing.T) {
+	store, err := db.Open(filepath.Join(t.TempDir(), "nemo.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.CreateDeviceWithID("dev1", "desk", "tok123"); err != nil {
+		t.Fatal(err)
+	}
+
+	up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	conns := make(chan int, 4)
+	attempt := 0
+	gsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		var setup map[string]any
+		if c.ReadJSON(&setup) != nil {
+			return
+		}
+		attempt++
+		n := attempt
+		conns <- n
+		_ = c.WriteJSON(map[string]any{"setupComplete": map[string]any{}})
+		if n == 1 {
+			// Simulate Gemini sending sleepy emotion, then crashing with 1011.
+			_ = c.WriteJSON(map[string]any{
+				"toolCall": map[string]any{
+					"functionCalls": []map[string]any{{
+						"id": "e1", "name": "set_emotion", "args": map[string]any{"emotion": "sleepy"},
+					}},
+				},
+			})
+			time.Sleep(40 * time.Millisecond)
+			_ = c.WriteMessage(websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "Internal error occurred."))
+			return
+		}
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer gsrv.Close()
+
+	g := gemini.New("k", "m")
+	g.LiveURL = "ws" + strings.TrimPrefix(gsrv.URL, "http")
+	hub := NewHub(store)
+	hub.EnableVoice(g, nil)
+	hsrv := httptest.NewServer(http.HandlerFunc(hub.HandleDevice))
+	defer hsrv.Close()
+
+	dev, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(hsrv.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dev.Close()
+
+	_ = dev.WriteJSON(map[string]string{"type": "auth", "token": "tok123"})
+	_ = dev.WriteJSON(map[string]string{"type": "session_start"})
+
+	// Wait for 2nd Gemini connection (auto-reconnect after 1011).
+	for i := 0; i < 2; i++ {
+		select {
+		case <-conns:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("expected 2 Gemini connections (initial + auto-reconnect), got %d", i)
+		}
+	}
+
+	// Drain messages from device socket: must NOT receive session_end_ack or sleepy emotion.
+	var sawHappy, sawMicTrue bool
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !(sawHappy && sawMicTrue) {
+		_ = dev.SetReadDeadline(time.Now().Add(1 * time.Second))
+		var m map[string]any
+		if err := dev.ReadJSON(&m); err != nil {
+			t.Fatal(err)
+		}
+		if m["type"] == "session_end_ack" {
+			t.Fatal("transient 1011 should auto-reconnect without sending session_end_ack")
+		}
+		if m["type"] == "set_emotion" {
+			if m["emotion"] == "sleepy" {
+				t.Fatal("set_emotion(sleepy) must be mapped to awake emotion during voice chat")
+			}
+			if m["emotion"] == "happy" {
+				sawHappy = true
+			}
+		}
+		if m["type"] == "mic_tx" && m["enable"] == true {
+			sawMicTrue = true
+		}
+	}
+	if !sawHappy || !sawMicTrue {
+		t.Fatalf("expected happy emotion + mic_tx=true after reconnect, happy=%v mic=%v", sawHappy, sawMicTrue)
+	}
+}
