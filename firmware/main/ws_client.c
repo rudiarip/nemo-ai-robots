@@ -114,8 +114,12 @@ static void handle_json(const char *text, int len)
         if (cJSON_IsString(st)) {
             if (strcmp(st->valuestring, "listening") == 0) {
                 oled_set_voice_state(OLED_VOICE_LISTEN);
+            } else if (strcmp(st->valuestring, "thinking") == 0) {
+                oled_set_voice_state(OLED_VOICE_THINK);
             } else if (strcmp(st->valuestring, "speaking") == 0) {
                 oled_set_voice_state(OLED_VOICE_SPEAK);
+            } else if (strcmp(st->valuestring, "settle") == 0) {
+                oled_set_voice_state(OLED_VOICE_SETTLE);
             } else if (strcmp(st->valuestring, "idle") == 0) {
                 oled_set_voice_state(OLED_VOICE_OFF);
             }

@@ -17,6 +17,8 @@
 
 #define NEMO_HEARTBEAT_MS          20000
 #define NEMO_IDLE_SLEEPY_MS        (90 * 1000)
+#define NEMO_PRESENCE_MS           (28 * 1000) /* soft glance before sleepy */
+#define NEMO_LOVE_COOLDOWN_MS      8000
 #define NEMO_TOUCH_LONG_MS         900
 #define NEMO_SHAKE_THRESHOLD       18000
 #define NEMO_MIC_RATE_HZ           16000

@@ -27,6 +27,15 @@ static const char *TAG = "nemo";
 static EventGroupHandle_t s_wifi_eg;
 #define WIFI_OK_BIT BIT0
 static int64_t s_last_activity_ms;
+static int64_t s_last_presence_ms;
+static int64_t s_last_love_ms;
+
+#ifndef NEMO_PRESENCE_MS
+#define NEMO_PRESENCE_MS (28 * 1000)
+#endif
+#ifndef NEMO_LOVE_COOLDOWN_MS
+#define NEMO_LOVE_COOLDOWN_MS 8000
+#endif
 
 static int64_t now_ms(void)
 {
@@ -298,7 +307,7 @@ static void app_loop(void *arg)
     char emotion_before[16] = "happy";
     bool was_upside = false;
 
-    /* double-tap → love; single tap (after wait) → weather */
+    /* double-tap → love; single tap (after wait) → acknowledge / weather / stop */
     int64_t tap_ms = 0;
     bool tap_pending = false;
 
@@ -307,13 +316,22 @@ static void app_loop(void *arg)
             int64_t t = now_ms();
             if (tap_pending && (t - tap_ms) < 400) {
                 tap_pending = false;
-                snprintf(emotion_before, sizeof(emotion_before), "%s", oled_get_emotion());
-                rx = RX_LOVE;
-                rx_until = t + 3500;
-                oled_set_emotion("love");
-                ws_client_send_state("love", oled_get_display_mode());
-                mark_activity();
-                ESP_LOGI(TAG, "double-tap -> love");
+                wake_if_sleepy();
+                if (t - s_last_love_ms < NEMO_LOVE_COOLDOWN_MS) {
+                    /* Affection cooldown — soft acknowledge instead of spam love. */
+                    oled_nudge_presence();
+                    mark_activity();
+                    ESP_LOGI(TAG, "double-tap -> presence (love cooldown)");
+                } else {
+                    snprintf(emotion_before, sizeof(emotion_before), "%s", oled_get_emotion());
+                    rx = RX_LOVE;
+                    rx_until = t + 3500;
+                    s_last_love_ms = t;
+                    oled_set_emotion("love");
+                    ws_client_send_state("love", oled_get_display_mode());
+                    mark_activity();
+                    ESP_LOGI(TAG, "double-tap -> love");
+                }
             } else {
                 tap_pending = true;
                 tap_ms = t;
@@ -330,10 +348,15 @@ static void app_loop(void *arg)
                 wake_if_sleepy();
                 const char *mode = oled_get_display_mode();
                 if (strcmp(mode, "face") == 0) {
+                    /* First tap on face = acknowledge (glance), stays on face.
+                     * Weather is still one more tap away after acknowledge? Keep toggle:
+                     * face → weather stays; but nudge presence so tap feels noticed. */
+                    oled_nudge_presence();
                     oled_set_display_mode("weather");
                     ws_client_request_weather(); /* refresh in the background */
                 } else {
                     oled_set_display_mode("face");
+                    oled_nudge_presence();
                 }
                 ws_client_send_state(oled_get_emotion(), oled_get_display_mode());
                 mark_activity();
@@ -355,17 +378,20 @@ static void app_loop(void *arg)
             mark_activity();
         }
 
-        /* Infer listen vs speak from playback (also recovers after barge-in flush). */
+        /* Voice face ritual: respect THINK/SETTLE from hub; local playback as backup. */
         if (ws_client_session_active()) {
+            oled_voice_state_t vs = oled_get_voice_state();
             if (audio_playback_active()) {
-                if (oled_get_voice_state() != OLED_VOICE_SPEAK) {
+                if (vs != OLED_VOICE_SPEAK) {
                     oled_set_voice_state(OLED_VOICE_SPEAK);
                 }
-            } else if (oled_get_voice_state() == OLED_VOICE_SPEAK) {
-                oled_set_voice_state(OLED_VOICE_LISTEN);
-            } else if (oled_get_voice_state() == OLED_VOICE_OFF) {
+            } else if (vs == OLED_VOICE_SPEAK) {
+                /* Soft settle after amp goes quiet (hub may also send settle). */
+                oled_set_voice_state(OLED_VOICE_SETTLE);
+            } else if (vs == OLED_VOICE_OFF) {
                 oled_set_voice_state(OLED_VOICE_LISTEN);
             }
+            /* THINK / SETTLE / LISTEN from server are left alone until playback. */
         } else if (oled_get_voice_state() != OLED_VOICE_OFF) {
             oled_set_voice_state(OLED_VOICE_OFF);
         }
@@ -456,6 +482,19 @@ static void app_loop(void *arg)
                 ESP_LOGI(TAG, "upright -> restore %s", oled_get_emotion());
             }
             was_upside = upside;
+        }
+
+        /* Presence: soft glance while idle so Nemo feels aware before sleepy. */
+        if (rx == RX_IDLE && !ws_client_session_active() &&
+            strcmp(oled_get_emotion(), "sleepy") != 0 &&
+            strcmp(oled_get_display_mode(), "face") == 0) {
+            int64_t idle = now_ms() - s_last_activity_ms;
+            if (idle > NEMO_PRESENCE_MS && idle < NEMO_IDLE_SLEEPY_MS &&
+                (now_ms() - s_last_presence_ms) > NEMO_PRESENCE_MS) {
+                oled_nudge_presence();
+                s_last_presence_ms = now_ms();
+                ESP_LOGI(TAG, "presence nudge");
+            }
         }
 
         if (rx == RX_IDLE &&

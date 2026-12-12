@@ -30,17 +30,21 @@ static uint8_t s_fb[128 * 64 / 8];
 static int64_t s_next_blink_us;
 static int64_t s_blink_until_us;
 static bool s_blinking;
+static int s_blink_eye; /* 0=both, 1=left only, 2=right only */
 static int s_bob;
 static int s_mouth;
 static int64_t s_next_mouth_us;
 static bool s_talking;
 static oled_voice_state_t s_voice = OLED_VOICE_OFF;
+static int64_t s_settle_until_us;   /* auto LISTEN after SETTLE */
+static int64_t s_anticipate_until_us; /* brief widen on first speak */
 static int s_zzz_phase;
 static float s_pupil_x; /* -12..12 px */
 static float s_pupil_y; /* -10..10 px */
 static float s_pupil_tx, s_pupil_ty; /* target the visible pupil glides toward */
 static float s_idle_glance_x, s_idle_glance_y;
 static int64_t s_next_glance_us;
+static int64_t s_glance_hold_until_us;
 
 static esp_err_t oled_cmd(uint8_t cmd)
 {
@@ -487,27 +491,29 @@ static bool emotion_can_blink(const char *e)
     return strcmp(e, "sleepy") != 0 && strcmp(e, "dizzy") != 0 && strcmp(e, "angry") != 0;
 }
 
-/* Listening: soft pulsing arcs (ears). Speaking: tiny sound bars under the chin. */
+/* Soft ear arcs / think pulse / speak bars — no blinking bottom dots. */
 static void draw_voice_chrome(void)
 {
     int64_t t = esp_timer_get_time();
     if (s_voice == OLED_VOICE_LISTEN) {
-        int ph = (int)((t / 180000) % 4);
+        int ph = (int)((t / 220000) % 3);
         for (int i = 0; i <= ph; i++) {
-            int r = 3 + i * 3;
             /* left ear arc */
-            fb_pixel(4 + i, 28 - r / 2, true);
+            fb_pixel(4 + i, 28 - (2 + i), true);
             fb_pixel(3 + i, 28, true);
-            fb_pixel(4 + i, 28 + r / 2, true);
+            fb_pixel(4 + i, 28 + (2 + i), true);
             /* right ear arc */
-            fb_pixel(123 - i, 28 - r / 2, true);
+            fb_pixel(123 - i, 28 - (2 + i), true);
             fb_pixel(124 - i, 28, true);
-            fb_pixel(123 - i, 28 + r / 2, true);
+            fb_pixel(123 - i, 28 + (2 + i), true);
         }
-        /* breathing dots */
-        if ((t / 250000) & 1) {
-            fb_pixel(62, 62, true);
-            fb_pixel(65, 62, true);
+    } else if (s_voice == OLED_VOICE_THINK) {
+        /* slow thinking pulse between the eyes */
+        int ph = (int)((t / 280000) % 3);
+        fb_pixel(60 + ph, 6, true);
+        fb_pixel(67 - ph, 6, true);
+        if (ph == 1) {
+            fb_pixel(64, 4, true);
         }
     } else if (s_voice == OLED_VOICE_SPEAK) {
         int ph = (int)((t / 90000) % 5);
@@ -543,6 +549,10 @@ static void draw_emotion_face(const char *e, bool blink)
     const int mx = 64, my = 50 + bob;
     float px = s_pupil_x * 0.7f;
     float py = s_pupil_y * 0.7f;
+    bool anticipate = esp_timer_get_time() < s_anticipate_until_us;
+    bool attentive = (s_voice == OLED_VOICE_LISTEN || s_voice == OLED_VOICE_THINK || anticipate);
+    bool blink_l = blink && (s_blink_eye == 0 || s_blink_eye == 1);
+    bool blink_r = blink && (s_blink_eye == 0 || s_blink_eye == 2);
 
     if (strcmp(e, "dizzy") == 0) {
         float ang = (float)(esp_timer_get_time() / 1000) * 0.025f;
@@ -630,13 +640,21 @@ static void draw_emotion_face(const char *e, bool blink)
 
     /* happy / sad / surprised / suspicious — full round eyes */
     int h = eye_h;
-    if (strcmp(e, "surprised") == 0) {
+    if (strcmp(e, "surprised") == 0 || anticipate) {
         h = 28;
+    } else if (attentive) {
+        h = 27; /* slightly more open while listening / thinking */
     }
-    draw_round_eye(left_x, eye_y, eye_w, h, px, py, blink);
-    draw_round_eye(right_x, eye_y, eye_w, h, px, py, blink);
+    /* Think: pupils drift up a touch (looking “into” the reply). */
+    if (s_voice == OLED_VOICE_THINK) {
+        py -= 1.5f;
+    } else if (s_voice == OLED_VOICE_LISTEN) {
+        py += 0.4f; /* attentive forward */
+    }
+    draw_round_eye(left_x, eye_y, eye_w, h, px, py, blink_l);
+    draw_round_eye(right_x, eye_y, eye_w, h, px, py, blink_r);
 
-    if (!blink) {
+    if (!blink_l || !blink_r) {
         if (strcmp(e, "sad") == 0) {
             /* soft brow tilt only — keep eyes full */
             for (int i = 0; i < 3; i++) {
@@ -646,26 +664,30 @@ static void draw_emotion_face(const char *e, bool blink)
             int phase = (int)((esp_timer_get_time() / 120000) % 16);
             draw_falling_tears(left_x + eye_w / 2, eye_y + h + 1, phase, 0);
             draw_falling_tears(right_x + eye_w / 2, eye_y + h + 2, phase, 5);
-        } else if (strcmp(e, "suspicious") == 0) {
-            /* thin brow, eyes stay full */
+        } else if (strcmp(e, "suspicious") == 0 || s_voice == OLED_VOICE_THINK) {
+            /* thin brow — also used as “thinking” cue */
             for (int i = 0; i < 2; i++) {
                 fb_line(left_x + 2, eye_y - 1 + i, left_x + eye_w - 2, eye_y + 2 + i);
                 fb_line(right_x + 2, eye_y + 2 + i, right_x + eye_w - 2, eye_y - 1 + i);
             }
         }
         /* happy: full eyes — smile is mouth only, no half-lid crop */
-        if (strcmp(e, "happy") == 0) {
+        if (strcmp(e, "happy") == 0 && s_voice == OLED_VOICE_OFF) {
             draw_blush(10, 38 + bob);
             draw_blush(110, 38 + bob);
             draw_happy_sparkles((int)(esp_timer_get_time() / 200000));
-        } else if (strcmp(e, "surprised") == 0) {
+        } else if (strcmp(e, "surprised") == 0 || anticipate) {
             /* raised brows */
             fb_hline(left_x + 4, eye_y - 3, eye_w - 8);
             fb_hline(right_x + 4, eye_y - 3, eye_w - 8);
+        } else if (attentive && strcmp(e, "happy") == 0) {
+            draw_blush(10, 38 + bob);
+            draw_blush(110, 38 + bob);
         }
     }
 
-    draw_mouth_nimo(e, mx, my, s_mouth, s_talking || s_voice == OLED_VOICE_SPEAK);
+    bool mouth_talk = s_talking || s_voice == OLED_VOICE_SPEAK;
+    draw_mouth_nimo(e, mx, my, s_mouth, mouth_talk);
     draw_voice_chrome();
 }
 
@@ -901,8 +923,17 @@ static void oled_render(void)
 
 static void schedule_next_blink(int64_t now)
 {
-    int span = 2200 + (int)((now / 1000) % 3300);
+    /* Varied cadence + occasional one-eye blink (Emo-like asymmetry). */
+    int span = 1800 + (int)((now / 1000) % 4200);
     s_next_blink_us = now + (int64_t)span * 1000;
+    int r = (int)((now / 7000) % 5);
+    if (r == 0) {
+        s_blink_eye = 1;
+    } else if (r == 1) {
+        s_blink_eye = 2;
+    } else {
+        s_blink_eye = 0;
+    }
 }
 
 void oled_init(void)
@@ -1035,8 +1066,16 @@ void oled_set_emotion(const char *emotion)
     if (!emotion) {
         return;
     }
+    bool changed = strcmp(s_emotion, emotion) != 0;
     snprintf(s_emotion, sizeof(s_emotion), "%s", emotion);
-    s_blinking = false;
+    /* Soft morph cue: quick both-eye blink when emotion changes. */
+    if (changed && emotion_can_blink(s_emotion)) {
+        s_blinking = true;
+        s_blink_eye = 0;
+        s_blink_until_us = esp_timer_get_time() + 120000;
+    } else {
+        s_blinking = false;
+    }
     /* Always show face when emotion changes — otherwise weather/clock hides it */
     if (strcmp(s_mode, "face") != 0) {
         snprintf(s_mode, sizeof(s_mode), "%s", "face");
@@ -1110,10 +1149,27 @@ void oled_set_voice_state(oled_voice_state_t st)
     if (s_voice == st) {
         return;
     }
+    /* Late settle after we already returned to listen — ignore. */
+    if (st == OLED_VOICE_SETTLE && s_voice == OLED_VOICE_LISTEN) {
+        return;
+    }
+    oled_voice_state_t prev = s_voice;
+    int64_t now = esp_timer_get_time();
     s_voice = st;
     s_talking = (st == OLED_VOICE_SPEAK);
     if (st != OLED_VOICE_SPEAK) {
         s_mouth = 0;
+    }
+    /* Anticipation: eyes widen just as Nemo starts talking. */
+    if (st == OLED_VOICE_SPEAK && prev != OLED_VOICE_SPEAK) {
+        s_anticipate_until_us = now + 200000;
+    }
+    if (st == OLED_VOICE_SETTLE) {
+        s_settle_until_us = now + 450000;
+        s_talking = false;
+        s_mouth = 1; /* soft smile settle */
+    } else {
+        s_settle_until_us = 0;
     }
     if (st != OLED_VOICE_OFF && strcmp(s_mode, "face") != 0) {
         snprintf(s_mode, sizeof(s_mode), "%s", "face");
@@ -1124,6 +1180,30 @@ void oled_set_voice_state(oled_voice_state_t st)
 oled_voice_state_t oled_get_voice_state(void)
 {
     return s_voice;
+}
+
+void oled_nudge_presence(void)
+{
+    if (!s_ok || strcmp(s_mode, "face") != 0) {
+        return;
+    }
+    if (s_voice != OLED_VOICE_OFF) {
+        return;
+    }
+    if (strcmp(s_emotion, "sleepy") == 0 || strcmp(s_emotion, "dizzy") == 0 ||
+        strcmp(s_emotion, "angry") == 0) {
+        return;
+    }
+    int64_t now = esp_timer_get_time();
+    /* Look toward the user-ish center-left, hold briefly, then resume wander. */
+    s_idle_glance_x = -3.5f + (float)((now / 13000) % 7);
+    s_idle_glance_y = -1.0f + (float)((now / 17000) % 3);
+    s_pupil_tx = s_idle_glance_x;
+    s_pupil_ty = s_idle_glance_y;
+    s_glance_hold_until_us = now + 900000;
+    s_next_glance_us = now + 2400000;
+    s_bob = 1;
+    s_dirty = true;
 }
 
 void oled_set_pupil(float x, float y)
@@ -1182,15 +1262,35 @@ void oled_tick(void)
     }
 
     int64_t now = esp_timer_get_time();
-    /* Idle glance: when not driven by tilt, eyes wander so Nemo feels alive. */
-    if (s_voice == OLED_VOICE_OFF && fabsf(s_pupil_tx) < 0.4f && fabsf(s_pupil_ty) < 0.4f) {
-        if (s_next_glance_us == 0 || now >= s_next_glance_us) {
-            s_idle_glance_x = (float)((now / 1000) % 17) - 8.0f;
-            s_idle_glance_y = (float)((now / 1700) % 11) - 5.0f;
-            s_next_glance_us = now + 1800000 + (now % 2200000);
+
+    /* SETTLE is brief — then back to listening so the ritual feels finished. */
+    if (s_voice == OLED_VOICE_SETTLE && s_settle_until_us > 0 && now >= s_settle_until_us) {
+        s_settle_until_us = 0;
+        s_voice = OLED_VOICE_LISTEN;
+        s_talking = false;
+        s_mouth = 0;
+        s_dirty = true;
+    }
+
+    /* Idle glance: wander when not held by presence nudge or strong tilt target. */
+    if (s_voice == OLED_VOICE_OFF) {
+        if (now < s_glance_hold_until_us) {
+            s_pupil_tx = s_idle_glance_x;
+            s_pupil_ty = s_idle_glance_y;
+        } else if (fabsf(s_pupil_tx) < 0.4f && fabsf(s_pupil_ty) < 0.4f) {
+            if (s_next_glance_us == 0 || now >= s_next_glance_us) {
+                s_idle_glance_x = (float)((now / 1000) % 17) - 8.0f;
+                s_idle_glance_y = (float)((now / 1700) % 11) - 5.0f;
+                s_next_glance_us = now + 1600000 + (now % 2800000);
+                s_glance_hold_until_us = now + 700000 + (now % 500000);
+            }
+            s_pupil_tx = s_idle_glance_x;
+            s_pupil_ty = s_idle_glance_y;
         }
-        s_pupil_tx = s_idle_glance_x;
-        s_pupil_ty = s_idle_glance_y;
+    } else if (s_voice == OLED_VOICE_THINK) {
+        /* soft upward drift while thinking */
+        s_pupil_tx *= 0.85f;
+        s_pupil_ty = -2.5f;
     }
     pupil_ease();
     bool sleepy = strcmp(s_emotion, "sleepy") == 0;
@@ -1205,14 +1305,19 @@ void oled_tick(void)
         int64_t period = 1200000;
         if (sleepy || dizzy || love || sad) {
             period = 500000;
-        } else if (happy || s_voice == OLED_VOICE_LISTEN) {
-            period = 900000; /* livelier idle / listening breathe */
+        } else if (s_voice == OLED_VOICE_LISTEN || s_voice == OLED_VOICE_THINK) {
+            period = 850000;
+        } else if (s_voice == OLED_VOICE_SPEAK) {
+            period = 700000;
+        } else if (happy) {
+            period = 1000000;
         }
         next_bob = now + period;
         s_dirty = true;
     }
 
-    if (dizzy || love || sad || happy || s_voice != OLED_VOICE_OFF) {
+    if (dizzy || love || sad || happy || s_voice != OLED_VOICE_OFF ||
+        now < s_anticipate_until_us) {
         s_dirty = true; /* spin / hearts / tears / sparkles / voice chrome */
     }
 
@@ -1232,10 +1337,16 @@ void oled_tick(void)
         } else if (s_talking || s_voice == OLED_VOICE_SPEAK) {
             s_mouth = (s_mouth % 3) + 1;
             s_next_mouth_us = now + 120000;
+        } else if (s_voice == OLED_VOICE_THINK) {
+            s_mouth = 0; /* closed / thoughtful */
+            s_next_mouth_us = now + 400000;
         } else if (s_voice == OLED_VOICE_LISTEN) {
             /* slight expectant mouth while listening */
             s_mouth = (s_mouth == 0) ? 1 : 0;
-            s_next_mouth_us = now + 400000;
+            s_next_mouth_us = now + 420000;
+        } else if (s_voice == OLED_VOICE_SETTLE) {
+            s_mouth = 1;
+            s_next_mouth_us = now + 300000;
         } else {
             static int dir = 1;
             s_mouth += dir;
@@ -1251,10 +1362,10 @@ void oled_tick(void)
         s_dirty = true;
     }
 
-    if (emotion_can_blink(s_emotion)) {
+    if (emotion_can_blink(s_emotion) && s_voice != OLED_VOICE_SPEAK) {
         if (!s_blinking && now >= s_next_blink_us) {
             s_blinking = true;
-            s_blink_until_us = now + 140000;
+            s_blink_until_us = now + (s_blink_eye == 0 ? 130000 : 100000);
             s_dirty = true;
         } else if (s_blinking && now >= s_blink_until_us) {
             s_blinking = false;

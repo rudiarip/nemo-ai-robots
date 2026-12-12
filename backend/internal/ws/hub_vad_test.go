@@ -1,6 +1,9 @@
 package ws
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestIsSpeechPostGainLevels(t *testing.T) {
 	v := &voiceSession{}
@@ -12,19 +15,19 @@ func TestIsSpeechPostGainLevels(t *testing.T) {
 	if v.noiseEMA < 1500 || v.noiseEMA > 2200 {
 		t.Fatalf("noiseEMA=%.1f after idle warmup", v.noiseEMA)
 	}
-	for _, peak := range []int64{3200, 4400, 5499} {
+	for _, peak := range []int64{3200, 5500, 7199} {
 		if v.isSpeech(peak) {
-			t.Fatalf("peak %d must not start speech", peak)
+			t.Fatalf("peak %d must not start speech (want start >= %.0f)", peak, vadStartPeak)
 		}
 	}
-	if !v.isSpeech(5500) {
+	if !v.isSpeech(7200) {
 		t.Fatalf("peak at vadStartPeak should start (noiseEMA=%.1f)", v.noiseEMA)
 	}
 	v.vadTalking = true
 	if !v.isSpeech(9000) {
 		t.Fatal("mid utterance should hang")
 	}
-	if !v.isSpeech(2800) {
+	if !v.isSpeech(3000) {
 		t.Fatal("hang peak should keep utterance open")
 	}
 	if v.isSpeech(2100) {
@@ -32,10 +35,36 @@ func TestIsSpeechPostGainLevels(t *testing.T) {
 	}
 }
 
+func TestHoldSoftMic(t *testing.T) {
+	v := &voiceSession{}
+	if v.holdSoftMic(2000, "dev") {
+		t.Fatal("not awaiting: must not hold")
+	}
+
+	v.awaitReplyUntil.Store(time.Now().Add(5 * time.Second).UnixNano())
+	if !v.holdSoftMic(2000, "dev") {
+		t.Fatal("idle during await must hold soft mic")
+	}
+	if !v.holdSoftMic(9000, "dev") {
+		t.Fatal("mid noise during await must still hold")
+	}
+	if v.holdSoftMic(13000, "dev") {
+		t.Fatal("barge-in peak must clear hold")
+	}
+	if v.awaitReplyUntil.Load() != 0 {
+		t.Fatal("awaitReplyUntil should clear on barge-in")
+	}
+
+	v.awaitReplyUntil.Store(time.Now().Add(-time.Millisecond).UnixNano())
+	if v.holdSoftMic(2000, "dev") {
+		t.Fatal("expired await must resume")
+	}
+}
+
 func TestResetVAD(t *testing.T) {
-	v := &voiceSession{vadTalking: true}
+	v := &voiceSession{vadTalking: true, vadEnded: true}
 	v.resetVAD()
-	if v.vadTalking {
-		t.Fatal("resetVAD must clear talking")
+	if v.vadTalking || v.vadEnded {
+		t.Fatal("resetVAD must clear talking and ended")
 	}
 }

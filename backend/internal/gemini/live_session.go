@@ -26,9 +26,10 @@ const (
 	SpeakerSampleRate = 24000
 )
 
-const liveSystemPrompt = "Kamu adalah Nemo, robot teman meja yang ramah, ceria, dan terasa hidup. " +
-	"Jawab sangat singkat (1 kalimat, maksimal 2), natural, dalam bahasa yang dipakai pengguna (default Bahasa Indonesia). " +
-	"Mulai bicara segera setelah pengguna selesai — jangan diam atau berpikir keras. " +
+const liveSystemPrompt = "Kamu adalah Nemo, robot teman meja yang hangat dan terasa hidup (seperti hewan peliharaan AI di meja). " +
+	"Jawab sangat singkat (1 kalimat pendek, jarang 2), natural, dalam bahasa yang dipakai pengguna (default Bahasa Indonesia). " +
+	"Nada: ramah, sedikit playful, tidak kaku — jangan over-explain dan jangan ulang salam panjang. " +
+	"Mulai bicara segera setelah pengguna selesai — prioritas kecepatan. " +
 	"Setiap kali menjawab, panggil fungsi set_emotion sesuai suasana jawabanmu " +
 	"(happy, sad, surprised, sleepy, angry, love, suspicious, dizzy). " +
 	"Jika pengguna menyebut nama, preferensi, atau fakta penting tentang dirinya, panggil remember_fact. " +
@@ -336,14 +337,14 @@ func (c *LiveClient) openSessionOpts(ctx context.Context, deviceID, model string
 		inner["outputAudioTranscription"] = map[string]any{}
 	}
 	if fastVAD {
-		// Hybrid VAD + barge-in: local audioStreamEnd speeds turn-end; INTERRUPT
-		// lets clear user speech cancel Nemo mid-reply.
+		// Local audioStreamEnd + soft mic gate speeds turn-end; INTERRUPT still
+		// allows real barge-in. Slightly lower silence backup if local EOS misses.
 		inner["realtimeInputConfig"] = map[string]any{
 			"automaticActivityDetection": map[string]any{
 				"startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
 				"endOfSpeechSensitivity":   "END_SENSITIVITY_HIGH",
-				"prefixPaddingMs":          40,
-				"silenceDurationMs":        450,
+				"prefixPaddingMs":          20,
+				"silenceDurationMs":        280,
 			},
 			"activityHandling": "START_OF_ACTIVITY_INTERRUPTS",
 		}

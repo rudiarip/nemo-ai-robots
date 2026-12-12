@@ -1,0 +1,694 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Nemo → Emo-like — Rencana Implementasi</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,700&family=Sora:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --ink: #071018;
+      --deep: #0c1a28;
+      --panel: #122536;
+      --line: #1e3a52;
+      --foam: #9fd6d0;
+      --foam-dim: #5f9e98;
+      --coral: #ff6a3d;
+      --sand: #f2e8d8;
+      --mute: #8aa3b5;
+      --ok: #6bcf8e;
+      --soon: #e8c35a;
+      --later: #7a90a4;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: "Sora", system-ui, sans-serif;
+      background:
+        radial-gradient(900px 480px at 12% -10%, rgba(255, 106, 61, 0.18), transparent 55%),
+        radial-gradient(700px 420px at 90% 8%, rgba(159, 214, 208, 0.12), transparent 50%),
+        linear-gradient(180deg, var(--ink), var(--deep) 40%, #091521);
+      color: var(--sand);
+      line-height: 1.55;
+      min-height: 100vh;
+    }
+
+    a { color: var(--foam); text-underline-offset: 3px; }
+    a:hover { color: #fff; }
+
+    .wrap {
+      width: min(1080px, calc(100% - 2rem));
+      margin: 0 auto;
+      padding: 2.5rem 0 5rem;
+    }
+
+    /* ---- hero ---- */
+    .hero {
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 2.5rem;
+      align-items: end;
+      min-height: min(78vh, 640px);
+      padding-bottom: 2rem;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .brand {
+      font-family: "Fraunces", Georgia, serif;
+      font-size: clamp(3.2rem, 8vw, 5.6rem);
+      font-weight: 700;
+      letter-spacing: -0.035em;
+      line-height: 0.92;
+      margin: 0 0 1rem;
+    }
+    .brand em {
+      font-style: normal;
+      color: var(--coral);
+    }
+
+    .lede {
+      max-width: 34rem;
+      font-size: 1.05rem;
+      color: var(--mute);
+      margin: 0 0 1.75rem;
+    }
+
+    .hero-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.65rem;
+    }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      padding: 0.45rem 0.8rem;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      font-size: 0.78rem;
+      color: var(--foam);
+      background: rgba(18, 37, 54, 0.65);
+    }
+    .chip i {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--coral);
+      display: inline-block;
+    }
+
+    .face-stage {
+      justify-self: end;
+      width: min(100%, 280px);
+      aspect-ratio: 1;
+      border-radius: 28px;
+      background:
+        linear-gradient(160deg, #163247, #0a1520 70%);
+      border: 1px solid var(--line);
+      position: relative;
+      overflow: hidden;
+      box-shadow: 0 30px 60px rgba(0, 0, 0, 0.35);
+    }
+    .face-stage::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: radial-gradient(circle at 50% 40%, rgba(159, 214, 208, 0.08), transparent 55%);
+      pointer-events: none;
+    }
+
+    .oled {
+      position: absolute;
+      inset: 18% 14% 28%;
+      background: #020608;
+      border-radius: 10px;
+      border: 2px solid #1a2d3d;
+      display: grid;
+      place-items: center;
+      overflow: hidden;
+    }
+    .eyes {
+      display: flex;
+      gap: 22px;
+      align-items: center;
+      transform: translateY(-4px);
+    }
+    .eye {
+      width: 34px;
+      height: 30px;
+      background: #f5f7f8;
+      border-radius: 50%;
+      position: relative;
+      animation: blink 4.8s infinite;
+    }
+    .eye::after {
+      content: "";
+      position: absolute;
+      width: 12px;
+      height: 12px;
+      background: #0a1218;
+      border-radius: 50%;
+      top: 10px;
+      left: 14px;
+      animation: glance 5.5s ease-in-out infinite;
+    }
+    .mouth {
+      position: absolute;
+      bottom: 18%;
+      width: 22px;
+      height: 10px;
+      border: 2.5px solid #f5f7f8;
+      border-top: 0;
+      border-radius: 0 0 14px 14px;
+      animation: talk 2.4s ease-in-out infinite;
+    }
+    .bob {
+      animation: bob 3.2s ease-in-out infinite;
+    }
+
+    @keyframes blink {
+      0%, 92%, 100% { transform: scaleY(1); }
+      94%, 96% { transform: scaleY(0.08); }
+    }
+    @keyframes glance {
+      0%, 40%, 100% { transform: translate(0, 0); }
+      50% { transform: translate(-5px, 1px); }
+      70% { transform: translate(4px, -1px); }
+    }
+    @keyframes talk {
+      0%, 100% { height: 8px; }
+      50% { height: 12px; }
+    }
+    @keyframes bob {
+      0%, 100% { transform: translateY(0); }
+      50% { transform: translateY(4px); }
+    }
+
+    .nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem 1.25rem;
+      padding: 1.25rem 0 0.25rem;
+      border-bottom: 1px solid transparent;
+      position: sticky;
+      top: 0;
+      z-index: 5;
+      background: linear-gradient(180deg, rgba(7, 16, 24, 0.96), rgba(7, 16, 24, 0.88));
+      backdrop-filter: blur(8px);
+      margin: 0 -0.25rem;
+      padding-left: 0.25rem;
+      padding-right: 0.25rem;
+    }
+    .nav a {
+      color: var(--mute);
+      text-decoration: none;
+      font-size: 0.9rem;
+      padding: 0.65rem 0;
+    }
+    .nav a:hover { color: var(--sand); }
+
+    section {
+      padding: 3.25rem 0 0.5rem;
+      border-bottom: 1px solid var(--line);
+    }
+    section:last-of-type { border-bottom: 0; }
+
+    h2 {
+      font-family: "Fraunces", Georgia, serif;
+      font-size: clamp(1.8rem, 3.5vw, 2.4rem);
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      margin: 0 0 0.75rem;
+    }
+    h3 {
+      font-family: "Fraunces", Georgia, serif;
+      font-size: 1.25rem;
+      font-weight: 600;
+      margin: 0 0 0.5rem;
+      letter-spacing: -0.015em;
+    }
+    .section-lead {
+      max-width: 40rem;
+      color: var(--mute);
+      margin: 0 0 1.75rem;
+    }
+
+    .gap-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 1rem;
+    }
+    .gap {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      padding: 1.15rem 1.25rem;
+    }
+    .gap h3 { color: var(--foam); }
+    .gap ul {
+      margin: 0.6rem 0 0;
+      padding-left: 1.1rem;
+      color: var(--mute);
+      font-size: 0.92rem;
+    }
+    .gap li { margin: 0.35rem 0; }
+    .gap strong { color: var(--sand); font-weight: 500; }
+
+    .tracks {
+      display: grid;
+      gap: 1.25rem;
+    }
+    .track {
+      display: grid;
+      grid-template-columns: 140px 1fr;
+      gap: 1.25rem;
+      padding: 1.35rem 0;
+      border-top: 1px solid var(--line);
+    }
+    .track:first-child { border-top: 0; padding-top: 0; }
+    .track-label {
+      font-family: "Fraunces", Georgia, serif;
+      font-size: 1.35rem;
+      color: var(--coral);
+      line-height: 1.2;
+    }
+    .track-body p {
+      margin: 0 0 0.85rem;
+      color: var(--mute);
+      max-width: 42rem;
+    }
+    .items {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: grid;
+      gap: 0.55rem;
+    }
+    .items li {
+      display: grid;
+      grid-template-columns: 72px 1fr;
+      gap: 0.75rem;
+      align-items: start;
+      font-size: 0.92rem;
+    }
+    .tag {
+      font-size: 0.68rem;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      padding: 0.28rem 0.45rem;
+      border-radius: 6px;
+      text-align: center;
+      white-space: nowrap;
+    }
+    .tag-now { background: rgba(107, 207, 142, 0.15); color: var(--ok); }
+    .tag-next { background: rgba(232, 195, 90, 0.15); color: var(--soon); }
+    .tag-hw { background: rgba(122, 144, 164, 0.2); color: var(--later); }
+
+    .phases {
+      display: grid;
+      gap: 0;
+      counter-reset: phase;
+    }
+    .phase {
+      display: grid;
+      grid-template-columns: 88px 1fr;
+      gap: 1rem;
+      padding: 1.4rem 0;
+      border-top: 1px solid var(--line);
+      counter-increment: phase;
+    }
+    .phase:first-child { border-top: 0; }
+    .phase-n {
+      font-family: "Fraunces", Georgia, serif;
+      font-size: 2rem;
+      color: var(--foam-dim);
+      line-height: 1;
+    }
+    .phase-n::before { content: "0" counter(phase); }
+    .phase-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin: 0.55rem 0 0.75rem;
+    }
+    .phase ul {
+      margin: 0;
+      padding-left: 1.15rem;
+      color: var(--mute);
+      font-size: 0.92rem;
+    }
+    .phase li { margin: 0.35rem 0; }
+    .phase code, .file {
+      font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+      font-size: 0.84em;
+      color: var(--foam);
+      background: rgba(159, 214, 208, 0.08);
+      padding: 0.05em 0.35em;
+      border-radius: 4px;
+    }
+
+    .matrix {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.9rem;
+    }
+    .matrix th,
+    .matrix td {
+      text-align: left;
+      padding: 0.75rem 0.65rem;
+      border-bottom: 1px solid var(--line);
+      vertical-align: top;
+    }
+    .matrix th {
+      color: var(--foam-dim);
+      font-weight: 500;
+      font-size: 0.78rem;
+    }
+    .matrix td:first-child { color: var(--sand); font-weight: 500; width: 28%; }
+    .matrix td { color: var(--mute); }
+
+    .principles {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 1rem;
+    }
+    .principle {
+      padding: 1.1rem 1.15rem;
+      border-left: 3px solid var(--coral);
+      background: rgba(18, 37, 54, 0.55);
+    }
+    .principle p {
+      margin: 0.4rem 0 0;
+      color: var(--mute);
+      font-size: 0.9rem;
+    }
+
+    footer {
+      margin-top: 3rem;
+      padding-top: 1.5rem;
+      border-top: 1px solid var(--line);
+      color: var(--mute);
+      font-size: 0.85rem;
+    }
+
+    @media (max-width: 820px) {
+      .hero { grid-template-columns: 1fr; min-height: 0; gap: 1.75rem; }
+      .face-stage { justify-self: start; width: min(100%, 220px); }
+      .gap-grid, .principles { grid-template-columns: 1fr; }
+      .track, .phase { grid-template-columns: 1fr; gap: 0.5rem; }
+      .items li { grid-template-columns: 64px 1fr; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .eye, .eye::after, .mouth, .bob { animation: none; }
+      html { scroll-behavior: auto; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="hero">
+      <div>
+        <h1 class="brand">Nemo → <em>Emo-like</em></h1>
+        <p class="lede">
+          Rencana implementasi supaya Nemo terasa hidup seperti Emo: muka yang bereaksi,
+          gerak yang punya niat, dan interaksi yang hangat — tanpa harus clone 1:1.
+        </p>
+        <div class="hero-meta">
+          <span class="chip"><i></i> muka OLED</span>
+          <span class="chip"><i></i> gerak &amp; posture</span>
+          <span class="chip"><i></i> vibe interaksi</span>
+        </div>
+      </div>
+      <div class="face-stage" aria-hidden="true">
+        <div class="oled bob">
+          <div class="eyes">
+            <div class="eye"></div>
+            <div class="eye"></div>
+          </div>
+          <div class="mouth"></div>
+        </div>
+      </div>
+    </header>
+
+    <nav class="nav" aria-label="Bagian">
+      <a href="#gap">Gap vs Emo</a>
+      <a href="#tracks">Tiga jalur</a>
+      <a href="#phases">Fase kerja</a>
+      <a href="#map">Peta file</a>
+      <a href="#principles">Prinsip</a>
+    </nav>
+
+    <section id="gap">
+      <h2>Yang sudah ada vs yang Emo-like butuhkan</h2>
+      <p class="section-lead">
+        Nemo sudah punya fondasi companion: emot OLED, voice Live, touch, MPU, memory.
+        Yang kurang terutama adalah <em>kesinambungan perilaku</em> — wajah, tubuh, dan
+        reaksi yang saling nyambung, bukan event terpisah.
+      </p>
+      <div class="gap-grid">
+        <article class="gap">
+          <h3>Nemo sekarang</h3>
+          <ul>
+            <li><strong>Emosi diskrit</strong> — happy, sad, love, sleepy, dizzy, angry…</li>
+            <li><strong>Voice chrome</strong> — listen arcs / speak bars, half-duplex</li>
+            <li><strong>Pupil glide + bob</strong> — wajah agak hidup di idle</li>
+            <li><strong>Touch / shake / tip</strong> — reaksi lokal singkat</li>
+            <li><strong>Gemini tools</strong> — set_emotion, remember_fact</li>
+            <li><strong>Tanpa servo</strong> — “gerak” masih di layar + sensor</li>
+          </ul>
+        </article>
+        <article class="gap">
+          <h3>Emo yang kita kejar</h3>
+          <ul>
+            <li><strong>Mikro-ekspresi</strong> — transisi, glance, anticipation</li>
+            <li><strong>Presence loop</strong> — idle ≠ mati; sering “perhatikan” kamu</li>
+            <li><strong>Body language</strong> — nod / tilt / lean (servo atau faux)</li>
+            <li><strong>Social timing</strong> — dengar → mikir → jawab → tunggu</li>
+            <li><strong>Affection grammar</strong> — tap, hold, proximity = bahasa</li>
+            <li><strong>Personality continuity</strong> — mood + memory yang konsisten</li>
+          </ul>
+        </article>
+      </div>
+    </section>
+
+    <section id="tracks">
+      <h2>Tiga jalur implementasi</h2>
+      <p class="section-lead">
+        Kerjakan paralel tapi jangan campur scope. Software muka dulu (cepat, tanpa HW baru),
+        lalu interaksi, lalu gerak fisik kalau servo ditambah.
+      </p>
+      <div class="tracks">
+        <article class="track">
+          <div class="track-label">Muka</div>
+          <div class="track-body">
+            <p>
+              OLED 128×64 tetap panggung utama. Target: ekspresi terasa seperti karakter,
+              bukan slideshow emot. Transisi halus, mata yang “cari”, mulut sinkron suara.
+            </p>
+            <ul class="items">
+              <li><span class="tag tag-now">sekarang</span><span>Emotion FSM + crossfade antar wajah (bukan hard cut)</span></li>
+              <li><span class="tag tag-now">sekarang</span><span>Idle presence: glance acak, blink asymmetric, soft sway</span></li>
+              <li><span class="tag tag-now">sekarang</span><span>Listening / thinking / speaking faces yang beda jelas</span></li>
+              <li><span class="tag tag-next">berikut</span><span>Anticipation: mata melebar 120–200&nbsp;ms sebelum reply audio</span></li>
+              <li><span class="tag tag-next">berikut</span><span>Mood blend: base emotion + overlay (blush, sweat, spark)</span></li>
+              <li><span class="tag tag-next">berikut</span><span>Gaze toward “user”: bias pupil ke arah mic / last loud</span></li>
+            </ul>
+          </div>
+        </article>
+
+        <article class="track">
+          <div class="track-label">Gerak</div>
+          <div class="track-body">
+            <p>
+              Tanpa servo, gerak = bob OLED + reaksi MPU. Dengan 1–2 servo (pan/tilt kepala),
+              Nemo bisa nod, curious lean, dan “mendengar” dengan tubuh.
+            </p>
+            <ul class="items">
+              <li><span class="tag tag-now">sekarang</span><span>Faux motion: bob amplitude ikut voice state &amp; emotion</span></li>
+              <li><span class="tag tag-now">sekarang</span><span>Shake / tip → gesture sequence (dizzy → recover), bukan 1 frame</span></li>
+              <li><span class="tag tag-next">berikut</span><span>Motion cues dari cloud: <code>set_gesture</code> (nod, shake_no, curious)</span></li>
+              <li><span class="tag tag-hw">hardware</span><span>Servo pan/tilt (atau 1-axis nod) + driver di firmware</span></li>
+              <li><span class="tag tag-hw">hardware</span><span>Gesture library: listen-lean, yes-nod, think-tilt, sleep-droop</span></li>
+              <li><span class="tag tag-hw">hardware</span><span>Safety: soft limits, idle park, mute servo saat charge/sleep</span></li>
+            </ul>
+          </div>
+        </article>
+
+        <article class="track">
+          <div class="track-label">Vibe</div>
+          <div class="track-body">
+            <p>
+              Emo terasa hidup karena selalu “ada di ruang yang sama”. Nemo harus punya ritme
+              sosial: notice → engage → reply → linger → idle, plus affection lewat touch.
+            </p>
+            <ul class="items">
+              <li><span class="tag tag-now">sekarang</span><span>Presence: setelah idle N detik, glance / soft happy (bukan spam chat)</span></li>
+              <li><span class="tag tag-now">sekarang</span><span>Touch grammar: tap = acknowledge, hold = affection, double = mode</span></li>
+              <li><span class="tag tag-now">sekarang</span><span>Voice timing: mic hold mati; Gemini VAD; latency target &lt;3&nbsp;s</span></li>
+              <li><span class="tag tag-next">berikut</span><span>Mood state di device + server (tired / playful / focused)</span></li>
+              <li><span class="tag tag-next">berikut</span><span>Proactive line jarang + kontekstual (cuaca, jam, memory)</span></li>
+              <li><span class="tag tag-next">berikut</span><span>Turn ritual: listen face → brief think → speak → soft settle</span></li>
+            </ul>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section id="phases">
+      <h2>Fase kerja</h2>
+      <p class="section-lead">
+        Urutan yang realistis untuk stack sekarang (ESP32 + Go hub + Gemini Live).
+        Tiap fase harus terasa beda di meja, bukan cuma di log.
+      </p>
+      <div class="phases">
+        <article class="phase">
+          <div class="phase-n"></div>
+          <div>
+            <h3>Wajah yang “ikut bicara”</h3>
+            <div class="phase-meta">
+              <span class="chip">firmware OLED</span>
+              <span class="chip">~1 minggu fokus</span>
+            </div>
+            <ul>
+              <li>State machine: <code>idle → listen → think → speak → settle</code> di <span class="file">oled.c</span></li>
+              <li>Hapus chrome yang mengganggu (titik kedip) — sudah mulai; lanjut rapikan arcs/bars</li>
+              <li>Transisi emot 2–4 frame (morph pupil/mouth), bukan cut instan</li>
+              <li>Anticipation: saat first audio dari hub, flash surprised/happy singkat</li>
+              <li>Idle glance loop + asymmetric blink (sudah ada blink; tambah variance)</li>
+            </ul>
+          </div>
+        </article>
+
+        <article class="phase">
+          <div class="phase-n"></div>
+          <div>
+            <h3>Bahasa sentuhan &amp; presence</h3>
+            <div class="phase-meta">
+              <span class="chip">main.c + hub</span>
+              <span class="chip">~1 minggu</span>
+            </div>
+            <ul>
+              <li>Definisikan grammar touch di <span class="file">main.c</span>: tap / double / long jelas terpisah</li>
+              <li>Affection cooldown supaya love tidak spam</li>
+              <li>Presence tick: kalau diam lama + tidak sleepy, soft glance / bob naik</li>
+              <li>Opsional: tool <code>nudge_presence</code> dari Gemini (jarang)</li>
+              <li>Pastikan wake-from-sleepy konsisten di semua path sentuhan</li>
+            </ul>
+          </div>
+        </article>
+
+        <article class="phase">
+          <div class="phase-n"></div>
+          <div>
+            <h3>Social timing voice</h3>
+            <div class="phase-meta">
+              <span class="chip">ws hub + Live</span>
+              <span class="chip">ongoing</span>
+            </div>
+            <ul>
+              <li>Pertahankan: no local <code>audioStreamEnd</code> hold (sudah di-push)</li>
+              <li>Ukur latency last-speech → first-audio; target p50 &lt; 2.5&nbsp;s</li>
+              <li>Sinkron <code>voice_state</code> ke OLED sebelum PCM terdengar</li>
+              <li>Setelah turn complete: settle face 300–500&nbsp;ms lalu idle presence</li>
+              <li>Prompt personality: pendek, hangat, jarang over-explain (Emo vibe)</li>
+            </ul>
+          </div>
+        </article>
+
+        <article class="phase">
+          <div class="phase-n"></div>
+          <div>
+            <h3>Gerak tubuh (opsional HW)</h3>
+            <div class="phase-meta">
+              <span class="chip">servo + firmware</span>
+              <span class="chip">setelah fase 1–3 stabil</span>
+            </div>
+            <ul>
+              <li>BOM: 1–2 micro servo + mount kepala / rumah OLED</li>
+              <li>API: <code>set_gesture</code> JSON dari hub; queue non-blocking di device</li>
+              <li>Library: nod, shake_no, curious_tilt, listen_lean, sleep_droop</li>
+              <li>Coupling: gesture ikut emotion (sad = droop, happy = slight bounce)</li>
+              <li>Jangan mulai sebelum muka + vibe terasa “hidup” tanpa servo</li>
+            </ul>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section id="map">
+      <h2>Peta sentuhan kode</h2>
+      <p class="section-lead">Di mana kerjaan paling besar akan mendarat.</p>
+      <table class="matrix">
+        <thead>
+          <tr>
+            <th>Area</th>
+            <th>File utama</th>
+            <th>Perubahan Emo-like</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Wajah &amp; animasi</td>
+            <td><span class="file">firmware/main/oled.c</span></td>
+            <td>FSM voice face, morph, glance, anticipation, mood overlay</td>
+          </tr>
+          <tr>
+            <td>Touch / sensor</td>
+            <td><span class="file">firmware/main/main.c</span></td>
+            <td>Touch grammar, presence, gesture sequences, wake paths</td>
+          </tr>
+          <tr>
+            <td>WS control</td>
+            <td><span class="file">firmware/main/ws_client.c</span></td>
+            <td><code>voice_state</code>, optional <code>set_gesture</code>, emotion timing</td>
+          </tr>
+          <tr>
+            <td>Voice hub</td>
+            <td><span class="file">backend/internal/ws/hub.go</span></td>
+            <td>Latency, half-duplex, push face states before audio</td>
+          </tr>
+          <tr>
+            <td>Gemini Live</td>
+            <td><span class="file">backend/internal/gemini/live_session.go</span></td>
+            <td>Personality, tools (emotion / memory / gesture), VAD params</td>
+          </tr>
+          <tr>
+            <td>Memory</td>
+            <td><span class="file">backend/internal/db</span></td>
+            <td>Mood + facts yang bikin “dia ingat kamu”</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="principles">
+      <h2>Prinsip supaya tidak overbuild</h2>
+      <div class="principles">
+        <article class="principle">
+          <h3>Alive ≠ noisy</h3>
+          <p>Gerakan kecil yang sering lebih Emo daripada animasi besar yang jarang. Diam yang nyaman &gt; spam.</p>
+        </article>
+        <article class="principle">
+          <h3>Face first</h3>
+          <p>Kalau wajah belum meyakinkan, servo hanya memperlihatkan kekakuan. Soft face dulu.</p>
+        </article>
+        <article class="principle">
+          <h3>One intention</h3>
+          <p>Satu momen = satu niat (dengar / pikir / jawab / sayang). Jangan campur chrome visual.</p>
+        </article>
+      </div>
+    </section>
+
+    <footer>
+      Nemo AI Robots — rencana Emo-like untuk muka, gerak, dan vibe.
+      Buka file ini di browser: <span class="file">docs/emo-like-plan.html</span>
+      <br />Status: fase muka + vibe diimplementasikan (tanpa servo / gerak fisik).
+    </footer>
+  </div>
+</body>
+</html>

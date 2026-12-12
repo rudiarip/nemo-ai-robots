@@ -5,7 +5,9 @@
 typedef enum {
     OLED_VOICE_OFF = 0,   /* not in a voice session */
     OLED_VOICE_LISTEN,    /* session active, waiting for user */
+    OLED_VOICE_THINK,     /* heard user; waiting for Nemo reply */
     OLED_VOICE_SPEAK,     /* Nemo is talking */
+    OLED_VOICE_SETTLE,    /* brief soft settle after speaking */
 } oled_voice_state_t;
 
 void oled_init(void);
@@ -20,6 +22,8 @@ void oled_set_talking(bool on);
 void oled_set_voice_state(oled_voice_state_t st);
 oled_voice_state_t oled_get_voice_state(void);
 void oled_set_pupil(float x, float y); /* roughly ±12 / ±10 from tilt */
+/* Soft idle glance — call from presence tick so Nemo notices the room. */
+void oled_nudge_presence(void);
 void oled_tick(void);
 const char *oled_get_emotion(void);
 const char *oled_get_display_mode(void);
