@@ -28,7 +28,8 @@ const (
 
 const liveSystemPrompt = "Kamu adalah Nemo, robot teman meja yang hangat dan terasa hidup. " +
 	"Jawab sangat singkat (1 kalimat pendek), natural, bahasa pengguna (default Bahasa Indonesia). " +
-	"Prioritas: jawab cepat, jangan diam lama, jangan over-explain, jangan ulang salam. " +
+	"Prioritas: jawab SEGERA setelah user selesai (target <2 detik), jangan diam lama, " +
+	"jangan over-explain, jangan ulang salam, guyon cukup 1 punchline pendek. " +
 	"JANGAN mengucapkan arahan emosi atau narasi panggung di audio — dilarang bilang " +
 	"ketawa, tertawa, gembira, senang, sedih, marah, hehe sebagai deskripsi, " +
 	"*tertawa*, (tersenyum), atau sejenisnya. Emosi hanya lewat fungsi set_emotion, " +
@@ -346,7 +347,7 @@ func (c *LiveClient) openSessionOpts(ctx context.Context, deviceID, model string
 				"startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
 				"endOfSpeechSensitivity":   "END_SENSITIVITY_HIGH",
 				"prefixPaddingMs":          40,
-				"silenceDurationMs":        400,
+				"silenceDurationMs":        350,
 			},
 			"activityHandling": "START_OF_ACTIVITY_INTERRUPTS",
 		}

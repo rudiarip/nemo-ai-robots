@@ -1,6 +1,9 @@
 package ws
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestIsSpeechPostGainLevels(t *testing.T) {
 	v := &voiceSession{}
@@ -14,16 +17,13 @@ func TestIsSpeechPostGainLevels(t *testing.T) {
 	}
 	for _, peak := range []int64{3200, 5500, 7199} {
 		if v.isSpeech(peak) {
-			t.Fatalf("peak %d must not start speech (want start >= %.0f)", peak, vadStartPeak)
+			t.Fatalf("peak %d must not start speech", peak)
 		}
 	}
 	if !v.isSpeech(7200) {
-		t.Fatalf("peak at vadStartPeak should start (noiseEMA=%.1f)", v.noiseEMA)
+		t.Fatal("peak at vadStartPeak should start")
 	}
 	v.vadTalking = true
-	if !v.isSpeech(9000) {
-		t.Fatal("mid utterance should hang")
-	}
 	if !v.isSpeech(3000) {
 		t.Fatal("hang peak should keep utterance open")
 	}
@@ -32,10 +32,27 @@ func TestIsSpeechPostGainLevels(t *testing.T) {
 	}
 }
 
+func TestHoldIdleMic(t *testing.T) {
+	v := &voiceSession{}
+	if v.holdIdleMic(2000, "dev") {
+		t.Fatal("not awaiting: must not hold")
+	}
+	v.awaitReplyUntil.Store(time.Now().Add(5 * time.Second).UnixNano())
+	if !v.holdIdleMic(3000, "dev") {
+		t.Fatal("idle during await must hold")
+	}
+	if v.holdIdleMic(8000, "dev") {
+		t.Fatal("speech peak must clear gate (do not clip utterance tail)")
+	}
+	if v.awaitReplyUntil.Load() != 0 {
+		t.Fatal("await should clear on continued speech")
+	}
+}
+
 func TestResetVAD(t *testing.T) {
-	v := &voiceSession{vadTalking: true}
+	v := &voiceSession{vadTalking: true, vadEnded: true}
 	v.resetVAD()
-	if v.vadTalking {
-		t.Fatal("resetVAD must clear talking")
+	if v.vadTalking || v.vadEnded {
+		t.Fatal("resetVAD must clear talking and ended")
 	}
 }

@@ -33,12 +33,16 @@ const (
 	// Mic stays muted after playback so speaker bleed cannot barge-in / cut replies.
 	echoTail = 400 * time.Millisecond
 
-	// Metrics-only local VAD. Local audioStreamEnd + soft-gate cut off the tail of
-	// real speech and made Gemini wait/re-EOS — felt like frequent errors + 8–11s lag.
-	// Gemini's own silenceDurationMs ends turns; we only ignore false starts post-play.
-	vadPostPlay  = 500 * time.Millisecond
-	vadStartPeak = 7200.0
-	vadHangPeak  = 3000.0
+	// After real silence, audioStreamEnd + drop IDLE mic only. Continuous idle PCM was
+	// keeping Gemini from ending the turn (20s+ lag). Continued speech (>= start peak)
+	// clears the gate immediately so we never clip the tail of an utterance.
+	vadPostPlay    = 500 * time.Millisecond
+	vadEndSilence  = 550 * time.Millisecond
+	vadMinSpeech   = 650 * time.Millisecond
+	vadEndDebounce = 1200 * time.Millisecond
+	vadAwaitReply  = 6 * time.Second
+	vadStartPeak   = 7200.0
+	vadHangPeak    = 3000.0
 )
 
 type voiceSession struct {
@@ -57,20 +61,25 @@ type voiceSession struct {
 	outBytes   atomic.Int64 // model audio received from Gemini
 	sentFrames atomic.Int64 // audio frames written to the robot
 
-	// reply latency: last speech-level mic → first model audio
+	// reply latency: frozen at local end-of-speech when possible
 	lastLoud       atomic.Int64 // unix nano
+	vadEndedAt     atomic.Int64
 	replyPending   atomic.Bool
 	speakAnnounced atomic.Bool
 	thinkAnnounced atomic.Bool
+	awaitReplyUntil atomic.Int64 // unix nano; drop idle mic until reply
 
 	// mic arrival jitter: largest gap between consecutive mic packets (ms, per log tick)
 	lastArr atomic.Int64 // unix nano of previous accepted packet
 	prevOK  atomic.Bool  // lastArr is valid (reset when Nemo speaks)
 	maxGap  atomic.Int64
 
-	// Speech tracking for latency metrics only (does not force Gemini turn end).
-	vadTalking bool
-	noiseEMA   float64
+	vadTalking  bool
+	vadEnded    bool
+	vadSpeechAt time.Time
+	vadLastLoud time.Time
+	vadLastEnd  time.Time
+	noiseEMA    float64
 }
 
 // noteArrival tracks the gap between consecutive (unmuted) mic packets.
@@ -132,10 +141,35 @@ func (v *voiceSession) isSpeech(peak int64) bool {
 	return p >= vadHangPeak || p > v.noiseEMA*1.7
 }
 
-// noteSpeech updates speech timing for reply latency. Does not call audioStreamEnd.
+func (v *voiceSession) clearAwaitReply() {
+	v.awaitReplyUntil.Store(0)
+}
+
+// holdIdleMic drops quiet frames after EOS so Gemini can finish the turn.
+// Any speech-level peak clears the gate (never clip a continued utterance).
+func (v *voiceSession) holdIdleMic(peak int64, deviceID string) bool {
+	until := v.awaitReplyUntil.Load()
+	if until == 0 {
+		return false
+	}
+	now := time.Now().UnixNano()
+	if now >= until {
+		v.awaitReplyUntil.Store(0)
+		log.Printf("voice %s: resume mic (await-reply timeout)", deviceID)
+		return false
+	}
+	if float64(peak) >= vadStartPeak {
+		v.awaitReplyUntil.Store(0)
+		v.vadEnded = false
+		log.Printf("voice %s: resume mic (continued speech peak=%d)", deviceID, peak)
+		return false
+	}
+	return true
+}
+
+// noteSpeech: after conservative silence, audioStreamEnd + idle-mic gate.
 func (v *voiceSession) noteSpeech(peak int64, deviceID string) {
 	now := time.Now()
-	// Right after Nemo speaks, speaker bleed looks loud — don't count as user speech yet.
 	if !v.vadTalking && now.UnixNano() < v.speakUntil.Load()+int64(vadPostPlay) {
 		if peak < int64(vadStartPeak) {
 			if v.noiseEMA < 1 {
@@ -148,20 +182,42 @@ func (v *voiceSession) noteSpeech(peak int64, deviceID string) {
 	}
 	if v.isSpeech(peak) {
 		v.lastLoud.Store(now.UnixNano())
+		v.vadLastLoud = now
 		v.replyPending.Store(true)
 		if !v.vadTalking {
 			v.vadTalking = true
+			v.vadEnded = false
+			v.vadSpeechAt = now
 			log.Printf("voice %s: speech level (peak=%d noise=%.0f)", deviceID, peak, v.noiseEMA)
 		}
 		return
 	}
-	if v.vadTalking {
-		v.vadTalking = false
+	if !v.vadTalking || v.vadEnded || v.gs == nil {
+		return
 	}
+	if now.Sub(v.vadSpeechAt) < vadMinSpeech || now.Sub(v.vadLastLoud) < vadEndSilence {
+		return
+	}
+	if !v.vadLastEnd.IsZero() && now.Sub(v.vadLastEnd) < vadEndDebounce {
+		return
+	}
+	v.vadEnded = true
+	v.vadTalking = false
+	v.vadEndedAt.Store(now.UnixNano())
+	v.replyPending.Store(true)
+	if err := v.gs.SendAudioStreamEnd(); err != nil {
+		log.Printf("voice %s: audioStreamEnd: %v", deviceID, err)
+		return
+	}
+	v.vadLastEnd = now
+	v.awaitReplyUntil.Store(now.Add(vadAwaitReply).UnixNano())
+	log.Printf("voice %s: end-of-speech (%d ms) -> audioStreamEnd; gate idle mic",
+		deviceID, now.Sub(v.vadSpeechAt).Milliseconds())
 }
 
 func (v *voiceSession) resetVAD() {
 	v.vadTalking = false
+	v.vadEnded = false
 }
 
 // logStats prints one diagnostic line per interval while the session is open.
@@ -449,6 +505,7 @@ func (h *Hub) flushPlayback(d *deviceConn, vs *voiceSession, reason string) {
 			n++
 		default:
 			vs.speakUntil.Store(0)
+			vs.clearAwaitReply()
 			vs.resetVAD()
 			_ = d.writeJSON(map[string]string{"type": "audio_flush"})
 			_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "listening"})
@@ -472,6 +529,10 @@ func (h *Hub) forwardMic(d *deviceConn, pcm []byte) {
 	}
 	vs.noteArrival()
 	peak := vs.noteMic(pcm)
+	if vs.holdIdleMic(peak, d.id) {
+		vs.micMuted_.Add(1)
+		return
+	}
 	if err := vs.gs.SendAudio(pcm); err != nil {
 		log.Printf("device %s mic->gemini: %v", d.id, err)
 		return
@@ -513,10 +574,14 @@ func (h *Hub) startVoice(d *deviceConn) {
 		OnAudio: func(pcm []byte) {
 			vs.outBytes.Add(int64(len(pcm)))
 			vs.prevOK.Store(false) // mic gaps while Nemo speaks are not network issues
+			vs.clearAwaitReply()
 			vs.resetVAD()
 			vs.thinkAnnounced.Store(false)
 			if vs.replyPending.CompareAndSwap(true, false) {
-				if t := vs.lastLoud.Load(); t > 0 {
+				if t := vs.vadEndedAt.Swap(0); t > 0 {
+					log.Printf("voice %s: reply latency %d ms (end-of-speech -> first Nemo audio)",
+						d.id, time.Since(time.Unix(0, t)).Milliseconds())
+				} else if t := vs.lastLoud.Load(); t > 0 {
 					log.Printf("voice %s: reply latency %d ms (last speech -> first Nemo audio)",
 						d.id, time.Since(time.Unix(0, t)).Milliseconds())
 				}
