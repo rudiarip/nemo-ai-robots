@@ -192,6 +192,7 @@ void ws_client_start(void)
     if (!s_send_mu) {
         s_send_mu = xSemaphoreCreateMutex();
     }
+    const bool use_tls = (strncmp(NEMO_SERVER_URL, "wss://", 6) == 0);
     esp_websocket_client_config_t cfg = {
         .uri = NEMO_SERVER_URL,
         .reconnect_timeout_ms = 5000,
@@ -200,7 +201,7 @@ void ws_client_start(void)
         .network_timeout_ms = 20000,
         .buffer_size = 16384,
         .task_stack = 8192,
-        .crt_bundle_attach = esp_crt_bundle_attach, /* needed for wss:// */
+        .crt_bundle_attach = use_tls ? esp_crt_bundle_attach : NULL,
         .disable_auto_reconnect = false,
         .ping_interval_sec = 20,
         .pingpong_timeout_sec = 60,

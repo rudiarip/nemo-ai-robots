@@ -9,7 +9,9 @@
 #define NEMO_WIFI_PASS "YOUR_WIFI_PASSWORD"
 #endif
 #ifndef NEMO_SERVER_URL
-#define NEMO_SERVER_URL "wss://nemo.rudiap.com/ws/device"
+/* Prefer LAN for low latency: ws://<PC-or-Armbian-LAN-IP>:8080/ws/device
+ * Production / remote: wss://nemo.rudiap.com/ws/device */
+#define NEMO_SERVER_URL "ws://192.168.1.100:8080/ws/device"
 #endif
 #ifndef NEMO_DEVICE_TOKEN
 #define NEMO_DEVICE_TOKEN "YOUR_DEVICE_TOKEN"

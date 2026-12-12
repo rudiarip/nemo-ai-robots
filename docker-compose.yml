@@ -11,6 +11,9 @@ services:
       CORS_ORIGIN: ${APP_URL:-http://localhost:8484}
     volumes:
       - ./data:/data
+    # LAN voice: ESP can use ws://<armbian-ip>:8080/ws/device (skip Cloudflare/Caddy).
+    ports:
+      - "8080:8080"
     expose:
       - "8080"
 
