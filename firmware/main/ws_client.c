@@ -10,12 +10,14 @@
 #include "esp_log.h"
 #include "esp_websocket_client.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nemo_config.h"
 #include "oled.h"
 
 static const char *TAG = "ws";
 static esp_websocket_client_handle_t s_client;
+static SemaphoreHandle_t s_send_mu; /* esp_websocket send APIs are not thread-safe */
 static bool s_authed;
 static bool s_session;
 static int64_t s_last_hb_ms;
@@ -37,10 +39,14 @@ static int64_t now_ms(void)
 
 static void send_text(const char *json)
 {
-    if (!s_client || !esp_websocket_client_is_connected(s_client)) {
+    if (!s_client || !esp_websocket_client_is_connected(s_client) || !s_send_mu) {
+        return;
+    }
+    if (xSemaphoreTake(s_send_mu, pdMS_TO_TICKS(500)) != pdTRUE) {
         return;
     }
     esp_websocket_client_send_text(s_client, json, strlen(json), pdMS_TO_TICKS(2000));
+    xSemaphoreGive(s_send_mu);
 }
 
 static void handle_json(const char *text, int len)
@@ -182,11 +188,15 @@ void ws_client_set_callbacks(ws_emotion_cb_t on_emotion, ws_mode_cb_t on_mode,
 
 void ws_client_start(void)
 {
+    if (!s_send_mu) {
+        s_send_mu = xSemaphoreCreateMutex();
+    }
     esp_websocket_client_config_t cfg = {
         .uri = NEMO_SERVER_URL,
         .reconnect_timeout_ms = 5000,
-        .network_timeout_ms = 15000,
-        .buffer_size = 8192,
+        .network_timeout_ms = 10000,
+        /* Larger RX/TX buffer absorbs brief TLS backpressure during mic uplink. */
+        .buffer_size = 16384,
         .task_stack = 8192,
         .crt_bundle_attach = esp_crt_bundle_attach, /* needed for wss:// */
         .disable_auto_reconnect = false,
@@ -250,11 +260,19 @@ void ws_client_session_end(void)
 
 int ws_client_send_pcm(const uint8_t *data, int len)
 {
-    if (!s_client || !s_authed || !s_session || !data || len <= 0) {
+    if (!s_client || !s_authed || !s_session || !data || len <= 0 || !s_send_mu) {
         return -1;
     }
     if (!esp_websocket_client_is_connected(s_client)) {
         return -1;
     }
-    return esp_websocket_client_send_bin(s_client, (const char *)data, len, pdMS_TO_TICKS(2000));
+    /* Mic task + heartbeat/app task race on the websocket client. Take the
+     * mutex briefly; if congested, drop this 40 ms frame instead of blocking
+     * ~2 s (that used to trip transport_poll_write and force a reconnect). */
+    if (xSemaphoreTake(s_send_mu, pdMS_TO_TICKS(20)) != pdTRUE) {
+        return -1;
+    }
+    int n = esp_websocket_client_send_bin(s_client, (const char *)data, len, pdMS_TO_TICKS(120));
+    xSemaphoreGive(s_send_mu);
+    return n;
 }

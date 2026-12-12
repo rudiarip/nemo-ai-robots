@@ -506,6 +506,14 @@ func (s *LiveSession) writeJSON(v any) error {
 	return s.conn.WriteJSON(v)
 }
 
+// writeJSONDeadline is writeJSON with a tighter deadline (mic uplink).
+func (s *LiveSession) writeJSONDeadline(v any, dl time.Duration) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	_ = s.conn.SetWriteDeadline(time.Now().Add(dl))
+	return s.conn.WriteJSON(v)
+}
+
 // SendAudio streams PCM16 mono @ MicSampleRate to the model.
 func (s *LiveSession) SendAudio(pcm []byte) error {
 	if len(pcm) == 0 {
@@ -516,14 +524,16 @@ func (s *LiveSession) SendAudio(pcm []byte) error {
 		return errors.New("session closed")
 	default:
 	}
-	return s.writeJSON(map[string]any{
+	// Keep mic writes snappy: a 5s stall here used to block the robot WS reader
+	// (before async mic pump) and still backs up micCh under load.
+	return s.writeJSONDeadline(map[string]any{
 		"realtimeInput": map[string]any{
 			"audio": map[string]any{
 				"data":     base64.StdEncoding.EncodeToString(pcm),
 				"mimeType": fmt.Sprintf("audio/pcm;rate=%d", MicSampleRate),
 			},
 		},
-	})
+	}, 800*time.Millisecond)
 }
 
 // SendAudioStreamEnd tells Gemini the user finished speaking (hybrid VAD).

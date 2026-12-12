@@ -19,8 +19,10 @@ import (
 
 var upgrader = websocket.Upgrader{
 	CheckOrigin:     func(r *http.Request) bool { return true },
-	ReadBufferSize:  4096,
-	WriteBufferSize: 4096,
+	// Robot streams ~32 KB/s mic uplink; keep the kernel+gorilla buffers ahead of
+	// Gemini write latency so TCP window never stalls the ESP (which DCs on write timeout).
+	ReadBufferSize:  16384,
+	WriteBufferSize: 8192,
 }
 
 const (
@@ -48,6 +50,7 @@ const (
 type voiceSession struct {
 	gs         *gemini.LiveSession
 	ch         chan []byte
+	micCh      chan []byte // async mic→Gemini; keeps device WS reader non-blocking
 	cancel     context.CancelFunc
 	speakUntil atomic.Int64 // unix nano; mic muted until then
 
@@ -473,7 +476,9 @@ func (h *Hub) HandleDevice(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = h.store.TouchDevice(device.ID)
 		if mt == websocket.BinaryMessage {
-			h.forwardMic(d, data)
+			// Never block the device reader on Gemini writes — a stalled read fills
+			// TCP window and the ESP websocket client disconnects on send timeout.
+			h.enqueueMic(d, data)
 			continue
 		}
 		var msg map[string]any
@@ -528,9 +533,39 @@ func (h *Hub) flushPlayback(d *deviceConn, vs *voiceSession, reason string) {
 	}
 }
 
-// forwardMic relays robot PCM16 @16 kHz to Gemini (half-duplex while Nemo speaks).
-func (h *Hub) forwardMic(d *deviceConn, pcm []byte) {
+// enqueueMic copies a mic frame onto the voice session queue (non-blocking).
+// ReadMessage's buffer is reused, so we must copy before returning to the read loop.
+func (h *Hub) enqueueMic(d *deviceConn, data []byte) {
 	vs := d.session()
+	if vs == nil || vs.micCh == nil {
+		return
+	}
+	pcm := make([]byte, len(data))
+	copy(pcm, data)
+	select {
+	case vs.micCh <- pcm:
+	default:
+		vs.micMuted_.Add(1) // drop oldest-path pressure; count as muted/dropped
+	}
+}
+
+// runMicPump drains micCh → Gemini off the device WS read goroutine.
+func (h *Hub) runMicPump(ctx context.Context, d *deviceConn, vs *voiceSession) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case pcm, ok := <-vs.micCh:
+			if !ok {
+				return
+			}
+			h.forwardMic(d, vs, pcm)
+		}
+	}
+}
+
+// forwardMic relays robot PCM16 @16 kHz to Gemini (half-duplex while Nemo speaks).
+func (h *Hub) forwardMic(d *deviceConn, vs *voiceSession, pcm []byte) {
 	if vs == nil || vs.gs == nil {
 		return
 	}
@@ -561,7 +596,11 @@ func (h *Hub) startVoice(d *deviceConn) {
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), maxVoiceSession)
-	vs := &voiceSession{ch: make(chan []byte, 512), cancel: cancel}
+	vs := &voiceSession{
+		ch:     make(chan []byte, 512),
+		micCh:  make(chan []byte, 48), // ~2 s @ 40 ms frames; drop on overflow
+		cancel: cancel,
+	}
 
 	handlers := gemini.SessionHandlers{
 		OnTranscript: func(input bool, text string) {
@@ -651,6 +690,7 @@ func (h *Hub) startVoice(d *deviceConn) {
 	d.mu.Unlock()
 
 	go h.runPacer(ctx, d, vs)
+	go h.runMicPump(ctx, d, vs)
 	go vs.logStats(ctx, d.id)
 	go func() {
 		<-ctx.Done() // max duration or explicit end
