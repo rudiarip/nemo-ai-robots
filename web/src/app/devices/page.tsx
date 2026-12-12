@@ -12,7 +12,23 @@ type Device = {
   last_seen?: string;
 };
 
-const EMOTIONS = ["happy", "sad", "surprised", "sleepy", "angry", "love", "suspicious", "dizzy"] as const;
+const EMOTIONS = [
+  "happy",
+  "sad",
+  "surprised",
+  "sleepy",
+  "angry",
+  "love",
+  "suspicious",
+  "dizzy",
+  "laugh",
+  "bored",
+  "shy",
+  "scared",
+  "cool",
+  "cold",
+  "wink",
+] as const;
 
 export default function DevicesPage() {
   const router = useRouter();

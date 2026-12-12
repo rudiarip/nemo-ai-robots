@@ -379,3 +379,26 @@ bool mpu_gentle_sway_detected(void)
     }
     return false;
 }
+
+bool mpu_sudden_jolt_detected(void)
+{
+    if (!s_ok) {
+        return false;
+    }
+    static int64_t s_last_jolt_us;
+    int64_t now = esp_timer_get_time();
+    if (now - s_last_jolt_us < 4000000) {
+        return false; /* 4s cooldown */
+    }
+    int16_t ax, ay, az;
+    if (!mpu_read_accel(&ax, &ay, &az)) {
+        return false;
+    }
+    float g = sqrtf((float)ax * (float)ax + (float)ay * (float)ay + (float)az * (float)az) / 16384.0f;
+    /* Free-fall (<0.45g) or sharp sudden pickup/drop (>1.85g), while not mid-shake */
+    if ((g < 0.45f || g > 1.85f) && s_shake_jerks < 2) {
+        s_last_jolt_us = now;
+        return true;
+    }
+    return false;
+}

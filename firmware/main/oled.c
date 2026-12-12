@@ -396,16 +396,45 @@ static void draw_angry_mark(int x, int y)
 
 static void draw_zzz(int phase)
 {
-    int base_x = 102;
-    int base_y = 8 - (phase % 3);
+    /* Staggered floating z -> Z -> Z drifting gently up-right */
+    int lift = phase % 4;
     if (phase >= 0) {
-        fb_glyph(base_x, base_y + 14, 'Z', 1);
+        fb_glyph(96, 20 - lift, 'z', 1);
     }
     if (phase >= 2) {
-        fb_glyph(base_x + 6, base_y + 6, 'Z', 1);
+        fb_glyph(104, 12 - lift, 'Z', 1);
     }
     if (phase >= 4) {
-        fb_glyph(base_x + 10, base_y, 'Z', 2);
+        fb_glyph(112, 3 - (lift / 2), 'Z', 2);
+    }
+}
+
+/* Thick curved eyelid arc: convex_down=true gives closed U lid, false gives happy ^ arc. */
+static void draw_curved_lid(int x, int y, int w, int depth, int thickness, bool convex_down)
+{
+    int half = w / 2;
+    if (half < 1) {
+        half = 1;
+    }
+    for (int i = 0; i < w; i++) {
+        int d = i - half;
+        int curve = (d * d * depth) / (half * half);
+        int py = convex_down ? (y + depth - curve) : (y + curve);
+        for (int t = 0; t < thickness; t++) {
+            fb_pixel(x + i, py + t, true);
+        }
+    }
+}
+
+/* Cute winking chevron pointing inward (dir=+1 gives '>', dir=-1 gives '<'). */
+static void draw_wink_eye(int x, int y, int w, int h, int dir)
+{
+    int cy = y + h / 2;
+    int x0 = (dir > 0) ? x + 4 : x + w - 5;
+    int x1 = (dir > 0) ? x + w - 4 : x + 4;
+    for (int t = -1; t <= 1; t++) {
+        fb_line(x0, y + 5 + t, x1, cy + t);
+        fb_line(x1, cy + t, x0, y + h - 5 + t);
     }
 }
 
@@ -416,6 +445,78 @@ static void draw_mouth_nimo(const char *e, int mx, int my, int open, bool talkin
         for (int i = -8; i <= 8; i++) {
             int y = my + (int)(sinf(i * 0.8f + t) * 4.0f);
             fb_pixel(mx + i, y, true);
+        }
+        return;
+    }
+    if (strcmp(e, "laugh") == 0) {
+        /* big joyful D-grin pulsing with open/talk */
+        int mh = 5 + (talking ? open : (open > 0 ? 2 : 0));
+        fb_fill_rect(mx - 11, my - 2, 22, mh, true);
+        fb_fill_rect(mx - 9, my, 18, mh - 2, false);
+        fb_hline(mx - 12, my - 2, 24);
+        return;
+    }
+    if (strcmp(e, "bored") == 0) {
+        /* periodic wide yawn, otherwise flat unimpressed line */
+        int64_t cyc = (esp_timer_get_time() / 250000) % 16;
+        if (cyc >= 10 && cyc <= 14) {
+            int r = (cyc == 12) ? 5 : 4;
+            fb_fill_circle(mx, my + 1, r, true);
+            fb_fill_circle(mx, my + 1, r - 2, false);
+        } else {
+            fb_hline(mx - 6, my + 1, 12);
+            fb_hline(mx - 6, my + 2, 12);
+        }
+        return;
+    }
+    if (strcmp(e, "shy") == 0) {
+        /* cute tiny 'w' cat mouth */
+        for (int i = -6; i <= 0; i++) {
+            int d = i + 3;
+            fb_pixel(mx + i, my + 1 - (d * d) / 4, true);
+        }
+        for (int i = 0; i <= 6; i++) {
+            int d = i - 3;
+            fb_pixel(mx + i, my + 1 - (d * d) / 4, true);
+        }
+        return;
+    }
+    if (strcmp(e, "scared") == 0) {
+        /* trembling hollow oval */
+        int jit = (int)((esp_timer_get_time() / 60000) % 3) - 1;
+        fb_fill_rect(mx - 6 + jit, my - 2, 12, 8, true);
+        fb_fill_rect(mx - 4 + jit, my, 8, 4, false);
+        return;
+    }
+    if (strcmp(e, "cool") == 0) {
+        /* confident smirk — right corner lifted */
+        fb_hline(mx - 7, my + 1, 10);
+        fb_hline(mx - 7, my + 2, 10);
+        fb_line(mx + 3, my + 1, mx + 9, my - 3);
+        fb_line(mx + 3, my + 2, mx + 9, my - 2);
+        return;
+    }
+    if (strcmp(e, "cold") == 0) {
+        /* chattering teeth + cold breath puff */
+        int jit = (int)((esp_timer_get_time() / 55000) & 1) ? 1 : -1;
+        fb_fill_rect(mx - 8 + jit, my - 1, 16, 6, true);
+        fb_fill_rect(mx - 6 + jit, my + 1, 12, 2, false);
+        for (int i = -4; i <= 4; i += 4) {
+            fb_vline(mx + i + jit, my, 4);
+        }
+        int puff = (int)((esp_timer_get_time() / 220000) % 5);
+        fb_circle(mx + 12 + puff * 2, my - 1 - puff, 2, false);
+        if (puff >= 2) {
+            fb_circle(mx + 16 + puff * 2, my - 3 - puff, 3, false);
+        }
+        return;
+    }
+    if (strcmp(e, "wink") == 0) {
+        /* cheeky smile */
+        for (int i = -7; i <= 7; i++) {
+            int y = my - (i * i) / 20;
+            fb_pixel(mx + i, y, true);
+            fb_pixel(mx + i, y + 1, true);
         }
         return;
     }
@@ -488,7 +589,8 @@ static void draw_mouth_nimo(const char *e, int mx, int my, int open, bool talkin
 
 static bool emotion_can_blink(const char *e)
 {
-    return strcmp(e, "sleepy") != 0 && strcmp(e, "dizzy") != 0 && strcmp(e, "angry") != 0;
+    return strcmp(e, "sleepy") != 0 && strcmp(e, "dizzy") != 0 && strcmp(e, "angry") != 0 &&
+           strcmp(e, "laugh") != 0 && strcmp(e, "cool") != 0 && strcmp(e, "wink") != 0;
 }
 
 /* Soft ear arcs / think pulse / speak bars — no blinking bottom dots. */
@@ -591,21 +693,145 @@ static void draw_emotion_face(const char *e, bool blink)
     }
 
     if (strcmp(e, "sleepy") == 0) {
-        /* soft U lids — intentional sleepy look */
-        int ly = eye_y + 8;
-        for (int i = 0; i < eye_w; i++) {
-            int dip = (i < eye_w / 2) ? (i * 5) / (eye_w / 2) : ((eye_w - 1 - i) * 5) / (eye_w / 2);
-            fb_pixel(left_x + i, ly + dip, true);
-            fb_pixel(left_x + i, ly + dip + 1, true);
-            fb_pixel(right_x + i, ly + dip, true);
-            fb_pixel(right_x + i, ly + dip + 1, true);
+        /* EMO-style sleeping: thick breathing curved lids, rare drowsy peek,
+         * soft blush, tiny 'o' mouth + expanding sleep bubble, and floating zZZ. */
+        int64_t t_ms = esp_timer_get_time() / 1000;
+        int breath = (int)((t_ms / 900) % 2); /* gentle 1 px rise/fall */
+        bool drowsy_peek = ((t_ms / 400) % 22) == 20; /* brief half-open peek every ~9s */
+        int ly = eye_y + 10 + breath;
+
+        if (drowsy_peek) {
+            /* brief drowsy half-open eyes */
+            draw_round_eye(left_x, eye_y + 8, eye_w, 12, 0, 2, false);
+            draw_round_eye(right_x, eye_y + 8, eye_w, 12, 0, 2, false);
+            fb_fill_rect(left_x, eye_y + 6, eye_w, 4, false);
+            fb_fill_rect(right_x, eye_y + 6, eye_w, 4, false);
+            fb_hline(left_x + 2, eye_y + 10, eye_w - 4);
+            fb_hline(right_x + 2, eye_y + 10, eye_w - 4);
+        } else {
+            /* thick smooth closed U eyelids + subtle corner lashes */
+            draw_curved_lid(left_x, ly, eye_w, 7, 4, true);
+            draw_curved_lid(right_x, ly, eye_w, 7, 4, true);
+            fb_pixel(left_x - 2, ly + 1, true);
+            fb_pixel(left_x - 1, ly + 2, true);
+            fb_pixel(right_x + eye_w + 1, ly + 1, true);
+            fb_pixel(right_x + eye_w, ly + 2, true);
         }
-        fb_hline(mx - 3, my, 6);
-        if (s_mouth >= 2) {
-            fb_circle(left_x - 3, my - 2, 2, true);
-            fb_circle(right_x + eye_w + 3, my - 2, 2, true);
-        }
+
+        draw_blush(8, 39 + breath);
+        draw_blush(112, 39 + breath);
+
+        /* tiny sleeping 'o' mouth + animated sleep bubble */
+        fb_circle(mx, my + breath, 2, false);
+        int bubble_r = 3 + (s_mouth % 3); /* expands & shrinks with snore cycle */
+        int bx = mx + 7 + (bubble_r / 2);
+        int by = my - 3 - (bubble_r / 2) + breath;
+        fb_circle(bx, by, bubble_r, false);
+        fb_pixel(bx - 1, by - 1, true); /* bubble glint */
+
         draw_zzz(s_zzz_phase);
+        return;
+    }
+
+    if (strcmp(e, "laugh") == 0) {
+        /* joyful thick ^ ^ arc eyes + blush + twinkling corner stars */
+        int ly = eye_y + 5;
+        draw_curved_lid(left_x, ly, eye_w, 9, 4, false);
+        draw_curved_lid(right_x, ly, eye_w, 9, 4, false);
+        draw_blush(8, 39 + bob);
+        draw_blush(112, 39 + bob);
+        int ph = (int)((esp_timer_get_time() / 180000) % 2);
+        draw_star(10, 8 + ph * 2);
+        draw_star(118, 10 - ph * 2);
+        draw_mouth_nimo(e, mx, my, s_mouth, s_talking || s_voice == OLED_VOICE_SPEAK);
+        draw_voice_chrome();
+        return;
+    }
+
+    if (strcmp(e, "cool") == 0) {
+        /* bold pixel sunglasses with animated diagonal glint sweep */
+        int gy = eye_y + 4;
+        const int gw = 38, gh = 20;
+        const int glx = 14, grx = 76;
+        /* bridge & temple arms */
+        fb_fill_rect(glx + gw, gy + 5, grx - (glx + gw), 4, true);
+        fb_fill_rect(4, gy + 5, glx - 4, 3, true);
+        fb_fill_rect(grx + gw, gy + 5, 124 - (grx + gw), 3, true);
+        /* left & right rounded lenses */
+        fb_fill_rect(glx + 2, gy, gw - 4, gh, true);
+        fb_fill_rect(glx, gy + 2, gw, gh - 4, true);
+        fb_fill_rect(grx + 2, gy, gw - 4, gh, true);
+        fb_fill_rect(grx, gy + 2, gw, gh - 4, true);
+        /* animated dark glint diagonal sweep */
+        int sweep = (int)((esp_timer_get_time() / 90000) % 28);
+        if (sweep < 18) {
+            for (int r = 2; r < gh - 2; r++) {
+                int gx = sweep * 2 - r;
+                if (gx >= 3 && gx < gw - 4) {
+                    fb_pixel(glx + gx, gy + r, false);
+                    fb_pixel(glx + gx + 1, gy + r, false);
+                    fb_pixel(grx + gx, gy + r, false);
+                    fb_pixel(grx + gx + 1, gy + r, false);
+                }
+            }
+        }
+        draw_mouth_nimo(e, mx, my, s_mouth, s_talking || s_voice == OLED_VOICE_SPEAK);
+        draw_voice_chrome();
+        return;
+    }
+
+    if (strcmp(e, "wink") == 0) {
+        /* left eye full & bright, right eye playful '<' wink + star + blush */
+        draw_round_eye(left_x, eye_y, eye_w, eye_h, px, py, false);
+        draw_wink_eye(right_x, eye_y, eye_w, eye_h, -1);
+        draw_blush(8, 39 + bob);
+        draw_blush(112, 39 + bob);
+        draw_star(118, 10 + (bob > 0 ? 1 : 0));
+        draw_mouth_nimo(e, mx, my, s_mouth, s_talking || s_voice == OLED_VOICE_SPEAK);
+        draw_voice_chrome();
+        return;
+    }
+
+    if (strcmp(e, "scared") == 0) {
+        /* wide jittering eyes with tiny pinprick pupils + sweat drop */
+        int64_t t = esp_timer_get_time();
+        int jx = (int)((t / 55000) % 3) - 1;
+        int jy = (int)((t / 70000) % 3) - 1;
+        int sx_l = left_x + jx, sx_r = right_x + jx, sy = eye_y + jy;
+        int sh = eye_h + 2;
+        fb_fill_rect(sx_l + 3, sy, eye_w - 6, sh, true);
+        fb_fill_rect(sx_l, sy + 3, eye_w, sh - 6, true);
+        fb_fill_rect(sx_r + 3, sy, eye_w - 6, sh, true);
+        fb_fill_rect(sx_r, sy + 3, eye_w, sh - 6, true);
+        /* tiny startled pinprick pupils */
+        fb_fill_rect(sx_l + eye_w / 2 - 2, sy + sh / 2 - 2, 5, 5, false);
+        fb_fill_rect(sx_r + eye_w / 2 - 2, sy + sh / 2 - 2, 5, 5, false);
+        /* raised nervous brows */
+        fb_line(sx_l + 2, sy - 2, sx_l + eye_w - 4, sy - 5);
+        fb_line(sx_r + 4, sy - 5, sx_r + eye_w - 2, sy - 2);
+        /* falling sweat drop on temple */
+        int sw = (int)((t / 130000) % 8);
+        draw_tear(118, 6 + sw * 2);
+        draw_mouth_nimo(e, mx, my, s_mouth, s_talking || s_voice == OLED_VOICE_SPEAK);
+        draw_voice_chrome();
+        return;
+    }
+
+    if (strcmp(e, "cold") == 0) {
+        /* shivering face + squinted eyes + frost stars + chattering breath */
+        int64_t t = esp_timer_get_time();
+        int shiv = ((t / 50000) & 1) ? 2 : -2;
+        draw_round_eye(left_x + shiv, eye_y + 4, eye_w, 18, px, py, blink_l);
+        draw_round_eye(right_x + shiv, eye_y + 4, eye_w, 18, px, py, blink_r);
+        /* tense cold brows */
+        for (int i = 0; i < 2; i++) {
+            fb_line(left_x + shiv, eye_y + 1 + i, left_x + eye_w + shiv, eye_y + 5 + i);
+            fb_line(right_x + shiv, eye_y + 5 + i, right_x + eye_w + shiv, eye_y + 1 + i);
+        }
+        draw_star(8, 8);
+        draw_star(120, 12);
+        draw_mouth_nimo(e, mx + shiv, my, s_mouth, s_talking || s_voice == OLED_VOICE_SPEAK);
+        draw_voice_chrome();
         return;
     }
 
@@ -625,10 +851,14 @@ static void draw_emotion_face(const char *e, bool blink)
         return;
     }
 
-    /* happy / sad / surprised / suspicious — full round eyes */
+    /* happy / sad / surprised / suspicious / bored / shy — full round eyes */
     int h = eye_h;
     if (strcmp(e, "surprised") == 0 || anticipate) {
         h = 28;
+    } else if (strcmp(e, "shy") == 0) {
+        h = 22;
+        px += 3.5f;
+        py += 2.5f;
     } else if (attentive) {
         h = 27; /* slightly more open while listening / thinking */
     }
@@ -642,7 +872,24 @@ static void draw_emotion_face(const char *e, bool blink)
     draw_round_eye(right_x, eye_y, eye_w, h, px, py, blink_r);
 
     if (!blink_l || !blink_r) {
-        if (strcmp(e, "sad") == 0) {
+        if (strcmp(e, "bored") == 0) {
+            /* heavy half-closed flat eyelids */
+            int lid_h = h / 2 - 1;
+            fb_fill_rect(left_x, eye_y, eye_w, lid_h, false);
+            fb_fill_rect(right_x, eye_y, eye_w, lid_h, false);
+            fb_hline(left_x, eye_y + lid_h, eye_w);
+            fb_hline(left_x, eye_y + lid_h + 1, eye_w);
+            fb_hline(right_x, eye_y + lid_h, eye_w);
+            fb_hline(right_x, eye_y + lid_h + 1, eye_w);
+        } else if (strcmp(e, "shy") == 0) {
+            /* heavy rosy blush hatches on both cheeks */
+            draw_blush(7, 37 + bob);
+            draw_blush(113, 37 + bob);
+            for (int k = 0; k < 3; k++) {
+                fb_line(8 + k * 3, 41 + bob, 10 + k * 3, 38 + bob);
+                fb_line(112 + k * 3, 41 + bob, 114 + k * 3, 38 + bob);
+            }
+        } else if (strcmp(e, "sad") == 0) {
             /* soft brow tilt only — keep eyes full */
             for (int i = 0; i < 3; i++) {
                 fb_line(left_x + 2, eye_y - 2 + i, left_x + eye_w - 2, eye_y + 2 + i);
@@ -1293,12 +1540,16 @@ void oled_tick(void)
     bool love = strcmp(s_emotion, "love") == 0;
     bool sad = strcmp(s_emotion, "sad") == 0;
     bool happy = strcmp(s_emotion, "happy") == 0;
+    bool anim_em = dizzy || love || sad || sleepy ||
+                   strcmp(s_emotion, "laugh") == 0 || strcmp(s_emotion, "scared") == 0 ||
+                   strcmp(s_emotion, "cool") == 0 || strcmp(s_emotion, "cold") == 0 ||
+                   strcmp(s_emotion, "bored") == 0 || strcmp(s_emotion, "wink") == 0;
 
     static int64_t next_bob;
     if (now >= next_bob) {
         s_bob = (s_bob == 0) ? 1 : (s_bob == 1 ? -1 : 0);
         int64_t period = 1200000;
-        if (sleepy || dizzy || love || sad) {
+        if (sleepy || dizzy || love || sad || strcmp(s_emotion, "laugh") == 0) {
             period = 500000;
         } else if (s_voice == OLED_VOICE_LISTEN || s_voice == OLED_VOICE_THINK) {
             period = 850000;
@@ -1313,7 +1564,7 @@ void oled_tick(void)
 
     /* Animated faces need refresh, but NOT every 50ms tick — full SSD1306 flush
      * on a shared I2C bus was causing hardware timeouts. Cap via next_face_us below. */
-    if (dizzy || love || sad || s_voice != OLED_VOICE_OFF || now < s_anticipate_until_us) {
+    if (anim_em || s_voice != OLED_VOICE_OFF || now < s_anticipate_until_us) {
         s_dirty = true;
     }
     (void)happy;

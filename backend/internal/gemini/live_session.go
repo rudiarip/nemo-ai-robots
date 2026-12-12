@@ -33,7 +33,7 @@ const liveSystemPrompt = "Kamu adalah Nemo, robot teman meja yang hangat dan ter
 	"JANGAN mengucapkan arahan emosi di audio (ketawa/gembira/tersenyum/dll). " +
 	"WAJIB: mulai audio jawaban SEBELUM tool call; set_emotion/get_weather boleh menyusul, jangan diam menunggu tool. " +
 	"Panggil set_emotion SETELAH atau sambil menjawab, jangan tunda audio demi tool. " +
-	"Emosi: happy, sad, surprised, angry, love, suspicious, dizzy (jangan pernah tidur/sleepy saat sedang ngobrol). " +
+	"Emosi: happy, sad, surprised, angry, love, suspicious, dizzy, laugh, bored, shy, scared, cool, cold, wink (jangan pernah tidur/sleepy saat sedang ngobrol). " +
 	"Jika pengguna sebut nama/preferensi/fakta penting, panggil remember_fact. " +
 	"Jika ditanya cuaca, panggil get_weather lalu jawab singkat. " +
 	"Jika diminta ganti ekspresi, panggil set_emotion saja. " +
@@ -202,7 +202,7 @@ func toolDeclarations(nonBlocking bool) []map[string]any {
 				"properties": map[string]any{
 					"emotion": map[string]any{
 						"type": "STRING",
-						"enum": []string{"happy", "sad", "surprised", "angry", "love", "suspicious", "dizzy"},
+						"enum": []string{"happy", "sad", "surprised", "angry", "love", "suspicious", "dizzy", "laugh", "bored", "shy", "scared", "cool", "cold", "wink"},
 					},
 				},
 				"required": []string{"emotion"},

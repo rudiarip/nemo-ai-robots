@@ -29,9 +29,16 @@ static EventGroupHandle_t s_wifi_eg;
 static int64_t s_last_activity_ms;
 static int64_t s_last_presence_ms;
 static int64_t s_last_love_ms;
+static int64_t s_last_wx_react_ms;
+static float s_wx_temp = 27.0f;
+static int s_wx_code = -1;
+static bool s_wx_react_pending;
 
 #ifndef NEMO_PRESENCE_MS
 #define NEMO_PRESENCE_MS (28 * 1000)
+#endif
+#ifndef NEMO_IDLE_BORED_MS
+#define NEMO_IDLE_BORED_MS (55 * 1000)
 #endif
 #ifndef NEMO_LOVE_COOLDOWN_MS
 #define NEMO_LOVE_COOLDOWN_MS 8000
@@ -47,13 +54,14 @@ static void mark_activity(void)
     s_last_activity_ms = now_ms();
 }
 
-/* Any intentional touch should wake Nemo from the idle sleepy face. */
+/* Any intentional touch should wake Nemo from idle sleepy or bored faces. */
 static void wake_if_sleepy(void)
 {
-    if (strcmp(oled_get_emotion(), "sleepy") == 0) {
+    const char *e = oled_get_emotion();
+    if (strcmp(e, "sleepy") == 0 || strcmp(e, "bored") == 0) {
         oled_set_emotion("happy");
         ws_client_send_state("happy", oled_get_display_mode());
-        ESP_LOGI(TAG, "wake from sleepy -> happy");
+        ESP_LOGI(TAG, "wake from %s -> happy", e);
     }
 }
 
@@ -79,6 +87,9 @@ static void on_weather(const char *line)
 static void on_weather_data(float temp_c, int code, float wind_kmh)
 {
     oled_set_weather(temp_c, code, wind_kmh); /* does not switch screens */
+    s_wx_temp = temp_c;
+    s_wx_code = code;
+    s_wx_react_pending = true;
 }
 
 static void on_pcm(const uint8_t *data, int len)
@@ -303,19 +314,22 @@ static void app_loop(void *arg)
     (void)arg;
     int clock_div = 0;
 
-    /* Sensor reactions (priority: shake > timed love/suspicious > upside sad) */
+    /* Sensor reactions (priority: shake > timed reaction > upside sad) */
     enum {
         RX_IDLE = 0,
         RX_DIZZY,
         RX_ANGRY,
         RX_LOVE,
         RX_SUSPICIOUS,
-        RX_SAD
+        RX_SAD,
+        RX_TIMED
     };
     int rx = RX_IDLE;
     int64_t rx_until = 0;
     char emotion_before[16] = "happy";
     bool was_upside = false;
+    int sway_alt = 0;
+    int presence_count = 0;
 
     /* double-tap → love; single tap (after wait) → acknowledge / weather / stop */
     int64_t tap_ms = 0;
@@ -328,10 +342,14 @@ static void app_loop(void *arg)
                 tap_pending = false;
                 wake_if_sleepy();
                 if (t - s_last_love_ms < NEMO_LOVE_COOLDOWN_MS) {
-                    /* Affection cooldown — soft acknowledge instead of spam love. */
-                    oled_nudge_presence();
+                    /* Affection cooldown — joyful laugh instead of spam love. */
+                    snprintf(emotion_before, sizeof(emotion_before), "%s", oled_get_emotion());
+                    rx = RX_TIMED;
+                    rx_until = t + 2800;
+                    oled_set_emotion("laugh");
+                    ws_client_send_state("laugh", oled_get_display_mode());
                     mark_activity();
-                    ESP_LOGI(TAG, "double-tap -> presence (love cooldown)");
+                    ESP_LOGI(TAG, "double-tap -> laugh (love cooldown)");
                 } else {
                     snprintf(emotion_before, sizeof(emotion_before), "%s", oled_get_emotion());
                     rx = RX_LOVE;
@@ -440,10 +458,22 @@ static void app_loop(void *arg)
             ESP_LOGI(TAG, "angry -> restore %s", oled_get_emotion());
         }
 
-        /* gentle sway → notice the user (wake from sleepy, else curious) */
+        /* sudden pickup / free-fall jolt → scared */
+        if (rx == RX_IDLE && !ws_client_session_active() && mpu_sudden_jolt_detected()) {
+            snprintf(emotion_before, sizeof(emotion_before), "%s", oled_get_emotion());
+            rx = RX_TIMED;
+            rx_until = now_ms() + 2500;
+            oled_set_emotion("scared");
+            ws_client_send_state("scared", oled_get_display_mode());
+            mark_activity();
+            ESP_LOGI(TAG, "jolt -> scared");
+        }
+
+        /* gentle sway → notice the user (wake from sleepy/bored, else alternate suspicious/shy) */
         if (rx == RX_IDLE && mpu_gentle_sway_detected() && !ws_client_session_active()) {
             snprintf(emotion_before, sizeof(emotion_before), "%s", oled_get_emotion());
-            if (strcmp(oled_get_emotion(), "sleepy") == 0) {
+            const char *cur = oled_get_emotion();
+            if (strcmp(cur, "sleepy") == 0 || strcmp(cur, "bored") == 0) {
                 snprintf(emotion_before, sizeof(emotion_before), "happy");
                 rx = RX_LOVE; /* timed restore stays happy after wake */
                 rx_until = now_ms() + 2800;
@@ -451,11 +481,12 @@ static void app_loop(void *arg)
                 ws_client_send_state("happy", oled_get_display_mode());
                 ESP_LOGI(TAG, "sway -> wake happy");
             } else {
+                const char *em = ((++sway_alt) & 1) ? "suspicious" : "shy";
                 rx = RX_SUSPICIOUS;
                 rx_until = now_ms() + 2500;
-                oled_set_emotion("suspicious");
-                ws_client_send_state("suspicious", oled_get_display_mode());
-                ESP_LOGI(TAG, "sway -> suspicious");
+                oled_set_emotion(em);
+                ws_client_send_state(em, oled_get_display_mode());
+                ESP_LOGI(TAG, "sway -> %s", em);
             }
             mark_activity();
         } else if (rx == RX_SUSPICIOUS && now_ms() >= rx_until) {
@@ -464,12 +495,12 @@ static void app_loop(void *arg)
             ws_client_send_state(oled_get_emotion(), oled_get_display_mode());
         }
 
-        /* timed love end */
-        if (rx == RX_LOVE && now_ms() >= rx_until) {
+        /* timed love / laugh / scared / wink / weather reaction end */
+        if ((rx == RX_LOVE || rx == RX_TIMED) && now_ms() >= rx_until) {
             rx = RX_IDLE;
             oled_set_emotion(emotion_before[0] ? emotion_before : "happy");
             ws_client_send_state(oled_get_emotion(), oled_get_display_mode());
-            ESP_LOGI(TAG, "love -> restore %s", oled_get_emotion());
+            ESP_LOGI(TAG, "timed reaction -> restore %s", oled_get_emotion());
         }
 
         /* upside-down → sad (hold while flipped) */
@@ -495,23 +526,65 @@ static void app_loop(void *arg)
             was_upside = upside;
         }
 
-        /* Presence: soft glance while idle so Nemo feels aware before sleepy. */
-        if (rx == RX_IDLE && !ws_client_session_active() &&
-            strcmp(oled_get_emotion(), "sleepy") != 0 &&
-            strcmp(oled_get_display_mode(), "face") == 0) {
-            int64_t idle = now_ms() - s_last_activity_ms;
-            if (idle > NEMO_PRESENCE_MS && idle < NEMO_IDLE_SLEEPY_MS &&
-                (now_ms() - s_last_presence_ms) > NEMO_PRESENCE_MS) {
-                oled_nudge_presence();
-                s_last_presence_ms = now_ms();
-                ESP_LOGI(TAG, "presence nudge");
+        /* Weather reaction: brief cold (rain/chilly) or cool (sunny hot) every 15 min when idle */
+        if (rx == RX_IDLE && s_wx_react_pending && !ws_client_session_active() &&
+            strcmp(oled_get_display_mode(), "face") == 0 &&
+            strcmp(oled_get_emotion(), "sleepy") != 0) {
+            s_wx_react_pending = false;
+            int64_t t = now_ms();
+            if (s_last_wx_react_ms == 0 || (t - s_last_wx_react_ms) > (15 * 60 * 1000)) {
+                const char *wx_em = NULL;
+                if (s_wx_code >= 51 || s_wx_temp <= 22.0f) {
+                    wx_em = "cold";
+                } else if (s_wx_code >= 0 && s_wx_code <= 1 && s_wx_temp >= 30.0f) {
+                    wx_em = "cool";
+                }
+                if (wx_em) {
+                    snprintf(emotion_before, sizeof(emotion_before), "%s", oled_get_emotion());
+                    rx = RX_TIMED;
+                    rx_until = t + 3200;
+                    s_last_wx_react_ms = t;
+                    oled_set_emotion(wx_em);
+                    ws_client_send_state(wx_em, oled_get_display_mode());
+                    ESP_LOGI(TAG, "weather -> %s (temp=%.1f code=%d)", wx_em, s_wx_temp, s_wx_code);
+                }
             }
         }
 
-        if (rx == RX_IDLE &&
-            (now_ms() - s_last_activity_ms) > NEMO_IDLE_SLEEPY_MS) {
-            if (strcmp(oled_get_emotion(), "sleepy") != 0 && !ws_client_session_active()) {
-                oled_set_emotion("sleepy");
+        /* Presence: soft glance or playful wink while idle so Nemo feels aware before bored/sleepy. */
+        if (rx == RX_IDLE && !ws_client_session_active() &&
+            strcmp(oled_get_emotion(), "sleepy") != 0 &&
+            strcmp(oled_get_emotion(), "bored") != 0 &&
+            strcmp(oled_get_display_mode(), "face") == 0) {
+            int64_t idle = now_ms() - s_last_activity_ms;
+            if (idle > NEMO_PRESENCE_MS && idle < NEMO_IDLE_BORED_MS &&
+                (now_ms() - s_last_presence_ms) > NEMO_PRESENCE_MS) {
+                s_last_presence_ms = now_ms();
+                if (((++presence_count) & 1) == 0) {
+                    snprintf(emotion_before, sizeof(emotion_before), "%s", oled_get_emotion());
+                    rx = RX_TIMED;
+                    rx_until = now_ms() + 1800;
+                    oled_set_emotion("wink");
+                    ESP_LOGI(TAG, "presence -> wink");
+                } else {
+                    oled_nudge_presence();
+                    ESP_LOGI(TAG, "presence nudge");
+                }
+            }
+        }
+
+        /* Idle progression: happy -> bored (yawn, 55s) -> sleepy (90s) */
+        if (rx == RX_IDLE && !ws_client_session_active()) {
+            int64_t idle = now_ms() - s_last_activity_ms;
+            if (idle > NEMO_IDLE_SLEEPY_MS) {
+                if (strcmp(oled_get_emotion(), "sleepy") != 0) {
+                    oled_set_emotion("sleepy");
+                }
+            } else if (idle > NEMO_IDLE_BORED_MS) {
+                if (strcmp(oled_get_emotion(), "bored") != 0 &&
+                    strcmp(oled_get_emotion(), "sleepy") != 0) {
+                    oled_set_emotion("bored");
+                }
             }
         }
 

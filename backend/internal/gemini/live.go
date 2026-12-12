@@ -65,7 +65,7 @@ func (c *LiveClient) callGenerateContent(ctx context.Context, model, prompt stri
 
 	sys := "You are Nemo, a friendly desk companion robot. Reply concisely in the user's language. " +
 		"Always respond with ONLY a single JSON object (no markdown): " +
-		`{"text":"<reply>","emotion":"<one of: happy,sad,surprised,sleepy,angry,love,suspicious,dizzy>"}. ` +
+		`{"text":"<reply>","emotion":"<one of: happy,sad,surprised,sleepy,angry,love,suspicious,dizzy,laugh,bored,shy,scared,cool,cold,wink>"}. ` +
 		"Pick emotion that matches the reply mood. If the user asks to change face/emotion, set that emotion and confirm briefly in text."
 
 	payload := map[string]any{
@@ -174,7 +174,8 @@ func (c *LiveClient) callGenerateContent(ctx context.Context, model, prompt stri
 
 func normalizeEmotion(e string) string {
 	switch strings.ToLower(strings.TrimSpace(e)) {
-	case "happy", "sad", "surprised", "sleepy", "angry", "love", "suspicious", "dizzy":
+	case "happy", "sad", "surprised", "sleepy", "angry", "love", "suspicious", "dizzy",
+		"laugh", "bored", "shy", "scared", "cool", "cold", "wink":
 		return strings.ToLower(strings.TrimSpace(e))
 	default:
 		return ""

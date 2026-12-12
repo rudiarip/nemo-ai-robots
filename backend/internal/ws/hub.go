@@ -1304,6 +1304,8 @@ func (h *Hub) runPacer(ctx context.Context, d *deviceConn, vs *voiceSession) {
 var validEmotions = map[string]bool{
 	"happy": true, "sad": true, "surprised": true, "sleepy": true,
 	"angry": true, "love": true, "suspicious": true, "dizzy": true,
+	"laugh": true, "bored": true, "shy": true, "scared": true,
+	"cool": true, "cold": true, "wink": true,
 }
 
 var validModes = map[string]bool{"face": true, "clock": true, "weather": true}
@@ -1313,12 +1315,22 @@ func (h *Hub) handleTool(d *deviceConn, name string, args map[string]any) map[st
 	case "set_emotion":
 		e, _ := args["emotion"].(string)
 		e = strings.ToLower(strings.TrimSpace(e))
-		if e == "confused" || e == "curious" {
+		switch e {
+		case "confused", "curious":
 			e = "suspicious"
-		}
-		// Keep Nemo awake/standby during active voice conversations (nighttime
-		// greetings often made Gemini pick "sleepy" unintentionally).
-		if e == "sleepy" {
+		case "excited", "joy":
+			e = "laugh"
+		case "yawn":
+			e = "bored"
+		case "blush", "embarrassed":
+			e = "shy"
+		case "shock", "shocked", "afraid":
+			e = "scared"
+		case "shiver", "freezing":
+			e = "cold"
+		case "sleepy":
+			// Keep Nemo awake/standby during active voice conversations (nighttime
+			// greetings often made Gemini pick "sleepy" unintentionally).
 			e = "happy"
 		}
 		if !validEmotions[e] {
