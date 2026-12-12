@@ -30,19 +30,15 @@ const (
 	// without padding the start of every reply.
 	playFrameBytes = 1920 // 40 ms @ 24 kHz PCM16 mono
 	playLead       = 350 * time.Millisecond
-	// Mic stays muted after playback so speaker bleed cannot barge-in / re-open turns.
-	echoTail = 450 * time.Millisecond
+	// Mic stays muted after playback so speaker bleed cannot barge-in / cut replies.
+	echoTail = 400 * time.Millisecond
 
-	// Hybrid turn-end: local silence → audioStreamEnd, then soft-gate mic until reply
-	// (or one nudge). Opening mic too early let idle noise delay Gemini another 5–7s.
-	vadPostPlay    = 550 * time.Millisecond
-	vadEndSilence  = 250 * time.Millisecond // snappier turn-end
-	vadMinSpeech   = 450 * time.Millisecond
-	vadEndDebounce = 700 * time.Millisecond
-	vadAwaitReply  = 8 * time.Second
-	vadStartPeak   = 7200.0
-	vadHangPeak    = 3000.0
-	vadBargePeak   = 18000.0 // don't clear gate on ordinary loud speech mid-wait
+	// Metrics-only local VAD. Local audioStreamEnd + soft-gate cut off the tail of
+	// real speech and made Gemini wait/re-EOS — felt like frequent errors + 8–11s lag.
+	// Gemini's own silenceDurationMs ends turns; we only ignore false starts post-play.
+	vadPostPlay  = 500 * time.Millisecond
+	vadStartPeak = 7200.0
+	vadHangPeak  = 3000.0
 )
 
 type voiceSession struct {
@@ -61,29 +57,20 @@ type voiceSession struct {
 	outBytes   atomic.Int64 // model audio received from Gemini
 	sentFrames atomic.Int64 // audio frames written to the robot
 
-	// reply latency: frozen at local end-of-speech (or last loud) → first model audio
+	// reply latency: last speech-level mic → first model audio
 	lastLoud       atomic.Int64 // unix nano
-	vadEndedAt     atomic.Int64 // unix nano when we sent audioStreamEnd
 	replyPending   atomic.Bool
-	speakAnnounced atomic.Bool // true after voice_state=speaking for this reply
+	speakAnnounced atomic.Bool
 	thinkAnnounced atomic.Bool
-	awaitNudged    atomic.Bool // one re-EOS if still waiting after first await window
-
-	// After EOS, drop soft mic until reply / real barge-in / final timeout.
-	awaitReplyUntil atomic.Int64 // unix nano; 0 = not gating
 
 	// mic arrival jitter: largest gap between consecutive mic packets (ms, per log tick)
 	lastArr atomic.Int64 // unix nano of previous accepted packet
 	prevOK  atomic.Bool  // lastArr is valid (reset when Nemo speaks)
 	maxGap  atomic.Int64
 
-	// Local VAD (device mic path while unmuted).
-	vadTalking  bool
-	vadEnded    bool
-	vadSpeechAt time.Time
-	vadLastLoud time.Time
-	vadLastEnd  time.Time
-	noiseEMA    float64
+	// Speech tracking for latency metrics only (does not force Gemini turn end).
+	vadTalking bool
+	noiseEMA   float64
 }
 
 // noteArrival tracks the gap between consecutive (unmuted) mic packets.
@@ -145,60 +132,10 @@ func (v *voiceSession) isSpeech(peak int64) bool {
 	return p >= vadHangPeak || p > v.noiseEMA*1.7
 }
 
-// armAwaitReply gates soft mic so noise cannot interrupt Gemini mid-think.
-func (v *voiceSession) armAwaitReply(d time.Duration) {
-	until := time.Now().Add(d).UnixNano()
-	for {
-		cur := v.awaitReplyUntil.Load()
-		if cur >= until {
-			return
-		}
-		if v.awaitReplyUntil.CompareAndSwap(cur, until) {
-			return
-		}
-	}
-}
-
-func (v *voiceSession) clearAwaitReply() {
-	v.awaitReplyUntil.Store(0)
-}
-
-// holdSoftMic drops idle/noise while awaiting a reply. Loud barge-in clears the gate.
-func (v *voiceSession) holdSoftMic(peak int64, deviceID string) bool {
-	until := v.awaitReplyUntil.Load()
-	if until == 0 {
-		return false
-	}
-	now := time.Now().UnixNano()
-	if now >= until {
-		// Still expecting audio: nudge Gemini once and keep noise out.
-		if v.replyPending.Load() && v.awaitNudged.CompareAndSwap(false, true) && v.gs != nil {
-			if err := v.gs.SendAudioStreamEnd(); err != nil {
-				log.Printf("voice %s: re-EOS nudge: %v", deviceID, err)
-			} else {
-				log.Printf("voice %s: await timeout, reply pending — re-EOS, keep soft-gate", deviceID)
-			}
-			v.armAwaitReply(vadAwaitReply)
-			return true
-		}
-		v.awaitReplyUntil.Store(0)
-		log.Printf("voice %s: resume mic (await-reply timeout)", deviceID)
-		return false
-	}
-	if float64(peak) >= vadBargePeak {
-		v.awaitReplyUntil.Store(0)
-		v.vadEnded = false
-		v.awaitNudged.Store(false)
-		log.Printf("voice %s: resume mic (barge-in peak=%d)", deviceID, peak)
-		return false
-	}
-	return true
-}
-
-// noteSpeech drives hybrid VAD: after local silence, finalize the turn and gate soft mic.
+// noteSpeech updates speech timing for reply latency. Does not call audioStreamEnd.
 func (v *voiceSession) noteSpeech(peak int64, deviceID string) {
 	now := time.Now()
-	// Right after Nemo speaks, speaker bleed looks loud — don't start a turn.
+	// Right after Nemo speaks, speaker bleed looks loud — don't count as user speech yet.
 	if !v.vadTalking && now.UnixNano() < v.speakUntil.Load()+int64(vadPostPlay) {
 		if peak < int64(vadStartPeak) {
 			if v.noiseEMA < 1 {
@@ -211,44 +148,20 @@ func (v *voiceSession) noteSpeech(peak int64, deviceID string) {
 	}
 	if v.isSpeech(peak) {
 		v.lastLoud.Store(now.UnixNano())
-		v.vadLastLoud = now
 		v.replyPending.Store(true)
 		if !v.vadTalking {
 			v.vadTalking = true
-			v.vadEnded = false
-			v.vadSpeechAt = now
 			log.Printf("voice %s: speech level (peak=%d noise=%.0f)", deviceID, peak, v.noiseEMA)
 		}
 		return
 	}
-	if !v.vadTalking || v.vadEnded || v.gs == nil {
-		return
+	if v.vadTalking {
+		v.vadTalking = false
 	}
-	if now.Sub(v.vadSpeechAt) < vadMinSpeech || now.Sub(v.vadLastLoud) < vadEndSilence {
-		return
-	}
-	if !v.vadLastEnd.IsZero() && now.Sub(v.vadLastEnd) < vadEndDebounce {
-		return
-	}
-	v.vadEnded = true
-	v.vadTalking = false
-	v.vadEndedAt.Store(now.UnixNano())
-	v.replyPending.Store(true)
-	if err := v.gs.SendAudioStreamEnd(); err != nil {
-		log.Printf("voice %s: audioStreamEnd: %v", deviceID, err)
-		return
-	}
-	v.vadLastEnd = now
-	v.awaitNudged.Store(false)
-	v.armAwaitReply(vadAwaitReply)
-	v.thinkAnnounced.Store(false)
-	log.Printf("voice %s: end-of-speech (utterance %d ms) -> audioStreamEnd; soft-gate mic",
-		deviceID, now.Sub(v.vadSpeechAt).Milliseconds())
 }
 
 func (v *voiceSession) resetVAD() {
 	v.vadTalking = false
-	v.vadEnded = false
 }
 
 // logStats prints one diagnostic line per interval while the session is open.
@@ -536,7 +449,6 @@ func (h *Hub) flushPlayback(d *deviceConn, vs *voiceSession, reason string) {
 			n++
 		default:
 			vs.speakUntil.Store(0)
-			vs.clearAwaitReply()
 			vs.resetVAD()
 			_ = d.writeJSON(map[string]string{"type": "audio_flush"})
 			_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "listening"})
@@ -560,11 +472,6 @@ func (h *Hub) forwardMic(d *deviceConn, pcm []byte) {
 	}
 	vs.noteArrival()
 	peak := vs.noteMic(pcm)
-	// After end-of-speech, drop soft/noise frames so Gemini is not interrupted mid-think.
-	if vs.holdSoftMic(peak, d.id) {
-		vs.micMuted_.Add(1)
-		return
-	}
 	if err := vs.gs.SendAudio(pcm); err != nil {
 		log.Printf("device %s mic->gemini: %v", d.id, err)
 		return
@@ -606,15 +513,10 @@ func (h *Hub) startVoice(d *deviceConn) {
 		OnAudio: func(pcm []byte) {
 			vs.outBytes.Add(int64(len(pcm)))
 			vs.prevOK.Store(false) // mic gaps while Nemo speaks are not network issues
-			vs.clearAwaitReply()
-			vs.awaitNudged.Store(false)
 			vs.resetVAD()
 			vs.thinkAnnounced.Store(false)
 			if vs.replyPending.CompareAndSwap(true, false) {
-				if t := vs.vadEndedAt.Swap(0); t > 0 {
-					log.Printf("voice %s: reply latency %d ms (end-of-speech -> first Nemo audio)",
-						d.id, time.Since(time.Unix(0, t)).Milliseconds())
-				} else if t := vs.lastLoud.Load(); t > 0 {
+				if t := vs.lastLoud.Load(); t > 0 {
 					log.Printf("voice %s: reply latency %d ms (last speech -> first Nemo audio)",
 						d.id, time.Since(time.Unix(0, t)).Milliseconds())
 				}
@@ -630,8 +532,6 @@ func (h *Hub) startVoice(d *deviceConn) {
 			}
 		},
 		OnInterrupted: func() {
-			// Empty interrupts (noise reopening a turn with nothing queued) were common;
-			// still flush so OLED returns to listen, but log stays honest.
 			h.flushPlayback(d, vs, "gemini-interrupt")
 		},
 		OnToolCall: func(name string, args map[string]any) map[string]any {

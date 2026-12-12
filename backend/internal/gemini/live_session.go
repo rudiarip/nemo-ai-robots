@@ -339,14 +339,14 @@ func (c *LiveClient) openSessionOpts(ctx context.Context, deviceID, model string
 		inner["outputAudioTranscription"] = map[string]any{}
 	}
 	if fastVAD {
-		// Local audioStreamEnd + soft mic gate speeds turn-end; INTERRUPT still
-		// allows real barge-in. Slightly lower silence backup if local EOS misses.
+		// Let Gemini own turn-end. Longer silence avoids cutting mid-phrase; half-duplex
+		// on our side mutes mic while Nemo speaks so INTERRUPT is mostly real barge-in.
 		inner["realtimeInputConfig"] = map[string]any{
 			"automaticActivityDetection": map[string]any{
 				"startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
 				"endOfSpeechSensitivity":   "END_SENSITIVITY_HIGH",
-				"prefixPaddingMs":          20,
-				"silenceDurationMs":        220,
+				"prefixPaddingMs":          40,
+				"silenceDurationMs":        400,
 			},
 			"activityHandling": "START_OF_ACTIVITY_INTERRUPTS",
 		}

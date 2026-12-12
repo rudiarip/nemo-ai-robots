@@ -1,9 +1,6 @@
 package ws
 
-import (
-	"testing"
-	"time"
-)
+import "testing"
 
 func TestIsSpeechPostGainLevels(t *testing.T) {
 	v := &voiceSession{}
@@ -35,39 +32,10 @@ func TestIsSpeechPostGainLevels(t *testing.T) {
 	}
 }
 
-func TestHoldSoftMic(t *testing.T) {
-	v := &voiceSession{}
-	if v.holdSoftMic(2000, "dev") {
-		t.Fatal("not awaiting: must not hold")
-	}
-
-	v.awaitReplyUntil.Store(time.Now().Add(5 * time.Second).UnixNano())
-	if !v.holdSoftMic(2000, "dev") {
-		t.Fatal("idle during await must hold soft mic")
-	}
-	if !v.holdSoftMic(9000, "dev") {
-		t.Fatal("mid noise during await must still hold")
-	}
-	if !v.holdSoftMic(13000, "dev") {
-		t.Fatal("13k must still hold (barge threshold is higher)")
-	}
-	if v.holdSoftMic(19000, "dev") {
-		t.Fatal("barge-in peak must clear hold")
-	}
-	if v.awaitReplyUntil.Load() != 0 {
-		t.Fatal("awaitReplyUntil should clear on barge-in")
-	}
-
-	v.awaitReplyUntil.Store(time.Now().Add(-time.Millisecond).UnixNano())
-	if v.holdSoftMic(2000, "dev") {
-		t.Fatal("expired await must resume")
-	}
-}
-
 func TestResetVAD(t *testing.T) {
-	v := &voiceSession{vadTalking: true, vadEnded: true}
+	v := &voiceSession{vadTalking: true}
 	v.resetVAD()
-	if v.vadTalking || v.vadEnded {
-		t.Fatal("resetVAD must clear talking and ended")
+	if v.vadTalking {
+		t.Fatal("resetVAD must clear talking")
 	}
 }
