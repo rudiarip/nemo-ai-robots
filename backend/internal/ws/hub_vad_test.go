@@ -5,31 +5,53 @@ import (
 	"time"
 )
 
-func TestIsSpeechPostGainLevels(t *testing.T) {
+func TestIsSpeechRMSLevels(t *testing.T) {
 	v := &voiceSession{}
 	for i := 0; i < 80; i++ {
-		if v.isSpeech(2000) {
-			t.Fatalf("idle peak 2000 must not start speech (noiseEMA=%.1f)", v.noiseEMA)
+		if v.isSpeech(2500, 600) {
+			t.Fatalf("idle rms 600 must not start speech (noiseEMA=%.1f)", v.noiseEMA)
 		}
 	}
-	if v.noiseEMA < 1500 || v.noiseEMA > 2200 {
+	if v.noiseEMA < 400 || v.noiseEMA > 800 {
 		t.Fatalf("noiseEMA=%.1f after idle warmup", v.noiseEMA)
 	}
-	for _, peak := range []int64{3200, 5500, 7199} {
-		if v.isSpeech(peak) {
-			t.Fatalf("peak %d must not start speech", peak)
-		}
+	// Soft speech: RMS above adaptive start, even if peak is modest.
+	if !v.isSpeech(4000, 1600) {
+		t.Fatal("rms 1600 should start speech on a quiet desk")
 	}
-	if !v.isSpeech(7200) {
-		t.Fatal("peak at vadStartPeak should start")
+	v.resetVAD()
+	v.noiseEMA = 600
+	// Below both RMS start and plosive peak: stay idle.
+	if v.isSpeech(4000, 900) {
+		t.Fatal("rms 900 below start threshold must not open")
+	}
+	// Plosive assist: high peak opens even if RMS is mid.
+	if !v.isSpeech(int64(vadStartPeak), 900) {
+		t.Fatal("plosive peak should start speech")
 	}
 	v.vadTalking = true
-	v.noiseEMA = 2000 // quiet desk; hang ~= vadHangPeak
-	if !v.isSpeech(3000) {
-		t.Fatal("hang peak should keep utterance open")
+	v.noiseEMA = 600 // hang rms ~= 870
+	if !v.isSpeech(2000, 1000) {
+		t.Fatal("hang rms should keep utterance open")
 	}
-	if v.isSpeech(2100) {
-		t.Fatal("drop to idle peak should leave speech")
+	if v.isSpeech(1800, 400) {
+		t.Fatal("drop below hang rms/peak should leave speech")
+	}
+}
+
+func TestPrerollKeepsOnset(t *testing.T) {
+	v := &voiceSession{}
+	v.pushPreroll([]byte{1, 2})
+	v.pushPreroll([]byte{3, 4})
+	for i := 0; i < prerollMaxFrames+3; i++ {
+		v.pushPreroll([]byte{byte(i), byte(i)})
+	}
+	if len(v.preroll) != prerollMaxFrames {
+		t.Fatalf("preroll len=%d want %d", len(v.preroll), prerollMaxFrames)
+	}
+	got := v.takePreroll()
+	if len(got) != prerollMaxFrames || v.preroll != nil {
+		t.Fatalf("takePreroll len=%d leftover=%v", len(got), v.preroll)
 	}
 }
 
@@ -104,23 +126,37 @@ func TestHoldIdleMicEosLockout(t *testing.T) {
 
 func TestResetVAD(t *testing.T) {
 	v := &voiceSession{vadTalking: true, vadEnded: true}
+	v.pushPreroll([]byte{1, 2})
 	v.resetVAD()
-	if v.vadTalking || v.vadEnded {
-		t.Fatal("resetVAD must clear talking and ended")
+	if v.vadTalking || v.vadEnded || v.preroll != nil {
+		t.Fatal("resetVAD must clear talking, ended, and preroll")
 	}
 }
 
 func TestHangThresholdCapsRoomNoise(t *testing.T) {
-	v := &voiceSession{vadTalking: true, noiseEMA: 3200}
-	h := v.hangThreshold()
-	if h > vadHangMax+0.1 {
-		t.Fatalf("hang=%.0f exceeds cap", h)
+	v := &voiceSession{vadTalking: true, noiseEMA: 900}
+	h := v.hangThresholdRMS()
+	if h > vadHangRMSMax+0.1 {
+		t.Fatalf("hang rms=%.0f exceeds cap", h)
 	}
-	// Desk noise ~3500 must end the utterance (was stuck 10–14s at hang=3000).
-	if v.isSpeech(3500) {
-		t.Fatalf("peak 3500 should be below hang %.0f", h)
+	// Desk noise below hang must end; speech energy must stay open.
+	if v.isSpeech(2500, 500) {
+		t.Fatalf("rms 500 should be below hang %.0f", h)
 	}
-	if !v.isSpeech(5000) {
-		t.Fatal("peak 5000 should stay in utterance")
+	if !v.isSpeech(3000, 1200) {
+		t.Fatal("rms 1200 should stay in utterance")
+	}
+}
+
+func TestNoteSpeechOpensAndEnds(t *testing.T) {
+	v := &voiceSession{noiseEMA: 500}
+	if !v.noteSpeech(6000, 1800, "dev") {
+		t.Fatal("first speech frame should report justStarted")
+	}
+	if !v.vadTalking {
+		t.Fatal("vadTalking should be set")
+	}
+	if v.noteSpeech(6000, 1800, "dev") {
+		t.Fatal("continuing speech must not re-report justStarted")
 	}
 }

@@ -128,21 +128,18 @@ static void handle_json(const char *text, int len)
     } else if (strcmp(type->valuestring, "voice_state") == 0) {
         const cJSON *st = cJSON_GetObjectItem(root, "state");
         if (cJSON_IsString(st)) {
+            /* OLED only — server owns uplink via mic_tx messages. Forcing mic_tx
+             * from voice_state starved Gemini (thinking) or fought downlink. */
             if (strcmp(st->valuestring, "listening") == 0) {
                 oled_set_voice_state(OLED_VOICE_LISTEN);
-                s_mic_tx = true;
             } else if (strcmp(st->valuestring, "thinking") == 0) {
                 oled_set_voice_state(OLED_VOICE_THINK);
-                /* Keep mic_tx as set by server mic_tx messages — do not force off
-                 * here (that starved Gemini of speech before EOS). */
             } else if (strcmp(st->valuestring, "speaking") == 0) {
                 oled_set_voice_state(OLED_VOICE_SPEAK);
-                s_mic_tx = false; /* speaker downlink owns the socket */
             } else if (strcmp(st->valuestring, "settle") == 0) {
                 oled_set_voice_state(OLED_VOICE_SETTLE);
             } else if (strcmp(st->valuestring, "idle") == 0) {
                 oled_set_voice_state(OLED_VOICE_OFF);
-                s_mic_tx = false;
             }
         }
     } else if (strcmp(type->valuestring, "error") == 0) {
@@ -306,19 +303,19 @@ int ws_client_send_pcm(const uint8_t *data, int len)
     if (!ws_client_mic_tx_allowed()) {
         return -1;
     }
-    /* One in-flight send. Prefer long timeout + rare sends (gated) over short
-     * timeouts that abort the whole websocket on brief stalls. */
+    /* One in-flight send. Cap wait so a stuck TLS write cannot starve I2S mic
+     * reads for many seconds (DMA overflow → uplink gaps). */
     if (xSemaphoreTake(s_send_mu, 0) != pdTRUE) {
         return -1;
     }
     int64_t t0 = now_ms();
-    int n = esp_websocket_client_send_bin(s_client, (const char *)data, len, pdMS_TO_TICKS(8000));
+    int n = esp_websocket_client_send_bin(s_client, (const char *)data, len, pdMS_TO_TICKS(2500));
     int dt = (int)(now_ms() - t0);
     xSemaphoreGive(s_send_mu);
     if (n < 0) {
-        s_mic_backoff_until_ms = now_ms() + 800;
-    } else if (dt >= 1000) {
-        s_mic_backoff_until_ms = now_ms() + 400;
+        s_mic_backoff_until_ms = now_ms() + 500;
+    } else if (dt >= 800) {
+        s_mic_backoff_until_ms = now_ms() + 250;
     }
     return n;
 }

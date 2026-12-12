@@ -371,14 +371,14 @@ func (c *LiveClient) openSessionOpts(ctx context.Context, deviceID, model string
 		inner["outputAudioTranscription"] = map[string]any{}
 	}
 	if fastVAD {
-		// Hybrid VAD: we also send audioStreamEnd after a local pause. Keep server
-		// silence short as a backup when EOS is delayed; half-duplex mutes speaker bleed.
+		// Hybrid VAD: local audioStreamEnd is primary. Gemini silence is a backup;
+		// prefix padding matches our ~200 ms preroll so onset audio is retained.
 		inner["realtimeInputConfig"] = map[string]any{
 			"automaticActivityDetection": map[string]any{
 				"startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
 				"endOfSpeechSensitivity":   "END_SENSITIVITY_HIGH",
-				"prefixPaddingMs":          20,
-				"silenceDurationMs":        300,
+				"prefixPaddingMs":          120,
+				"silenceDurationMs":        400,
 			},
 			"activityHandling": "START_OF_ACTIVITY_INTERRUPTS",
 		}

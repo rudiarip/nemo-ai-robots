@@ -27,12 +27,12 @@ typedef struct {
     size_t len;
 } play_msg_t;
 
-/* Jitter buffer: Wi-Fi + Cloudflare deliver audio in bursts. Prefill enough that a
- * brief TLS stall (mic uplink / tunnel) does not underrun into audible chop. */
-#define PLAY_QUEUE_SLOTS 36      /* 36 x 40 ms ≈ 1.4 s */
-#define PLAY_PREBUFFER_FRAMES 6  /* ~240 ms before first sample */
-#define PLAY_PREBUFFER_MAX_MS 350
-#define PLAY_TAIL_MS 500         /* keep mic TX off briefly after speech */
+/* Jitter buffer for LAN (and mild Wi-Fi jitter). Smaller prebuffer = faster first
+ * word; DMA silence (auto_clear) covers brief underruns without buzz. */
+#define PLAY_QUEUE_SLOTS 28      /* 28 x 40 ms ≈ 1.1 s */
+#define PLAY_PREBUFFER_FRAMES 3  /* ~120 ms before first sample */
+#define PLAY_PREBUFFER_MAX_MS 200
+#define PLAY_TAIL_MS 280         /* keep mic TX off briefly after speech */
 
 static volatile uint32_t s_last_play_tick;
 static volatile bool s_playing;
@@ -63,7 +63,7 @@ static void play_task(void *arg)
                 continue;
             }
         }
-        if (xQueueReceive(s_play_q, &msg, pdMS_TO_TICKS(280)) != pdTRUE) {
+        if (xQueueReceive(s_play_q, &msg, pdMS_TO_TICKS(160)) != pdTRUE) {
             playing = false; /* underrun / end of reply: refill before resuming */
             s_playing = false;
             first = 0;
@@ -113,10 +113,9 @@ void audio_init(void)
 
     i2s_chan_config_t rx_chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     i2s_chan_config_t tx_chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_1, I2S_ROLE_MASTER);
-    /* Speaker: ~160 ms of hardware buffering, and emit silence (not a repeated buffer =
-     * buzz/stutter) if the queue ever runs dry. */
-    tx_chan_cfg.dma_desc_num = 8;
-    tx_chan_cfg.dma_frame_num = 480;
+    /* Speaker: ~80 ms DMA buffering; emit silence (not a repeated buffer) on underrun. */
+    tx_chan_cfg.dma_desc_num = 6;
+    tx_chan_cfg.dma_frame_num = 320;
     tx_chan_cfg.auto_clear = true;
 
     esp_err_t err = i2s_new_channel(&rx_chan_cfg, NULL, &s_rx);

@@ -28,27 +28,37 @@ var upgrader = websocket.Upgrader{
 
 const (
 	maxVoiceSession = 10 * time.Minute
-	// Firmware holds ~1.4 s play queue with ~240 ms prebuffer. Stay ~500 ms ahead so
-	// Cloudflare/TLS hiccups do not underrun into choppy speaker audio.
+	// Firmware holds ~1.0 s play queue with ~120 ms prebuffer. Stay ~320 ms ahead —
+	// enough for LAN jitter without adding a half-second of reply lag.
 	playFrameBytes = 1920 // 40 ms @ 24 kHz PCM16 mono
-	playLead       = 500 * time.Millisecond
+	playLead       = 320 * time.Millisecond
 	// Mic stays muted after playback so speaker bleed cannot barge-in / cut replies.
-	echoTail = 450 * time.Millisecond
+	echoTail = 280 * time.Millisecond
 
-	// End-of-speech: wait for a real pause, then EOS once. Logs showed EOS↔resume
-	// thrash (peak ~8k tails) chopping phrases and delaying Gemini 8–14s.
-	vadPostPlay    = 400 * time.Millisecond
-	vadEndSilence  = 700 * time.Millisecond
-	vadMinSpeech   = 400 * time.Millisecond
-	vadEndDebounce = 2200 * time.Millisecond
+	// End-of-speech: short real pause, then EOS once. Debounce still blocks thrash
+	// (peak ~8k tails) that used to chop phrases and delay Gemini 8–14s.
+	vadPostPlay    = 220 * time.Millisecond
+	vadEndSilence  = 380 * time.Millisecond
+	vadMinSpeech   = 260 * time.Millisecond
+	vadEndDebounce = 1100 * time.Millisecond
 	vadAwaitReply  = 8 * time.Second
-	vadEosLockout  = 1400 * time.Millisecond // ignore soft barge right after EOS
-	vadStartPeak   = 7200.0
-	vadHangPeak    = 3000.0
-	vadHangMax     = 4800.0
+	vadEosLockout  = 900 * time.Millisecond // ignore soft barge right after EOS
+
+	// Start/hang use RMS (energy). Peak is a plosive assist + hard barge only —
+	// peak-only gating previously deafened soft speech and chopped word onsets.
+	vadStartRMS    = 1100.0
+	vadStartRMSMax = 2600.0
+	vadStartPeak   = 5200.0 // plosive assist (OR with RMS)
+	vadHangRMS     = 650.0
+	vadHangRMSMax  = 1500.0
+	vadHangPeak    = 2600.0
+	vadHangMax     = 4200.0
 	vadBargePeak   = 10000.0 // soft reopen (sustained)
 	vadHardBarge   = 16000.0 // instant reopen (true cut-in)
 	vadBargeFrames = 4       // ~soft barge must hold this many frames
+
+	// Keep ~200 ms of pre-speech frames so "Ha…" is not lost before VAD opens.
+	prerollMaxFrames = 5
 )
 
 type voiceSession struct {
@@ -86,9 +96,10 @@ type voiceSession struct {
 	vadSpeechAt time.Time
 	vadLastLoud time.Time
 	vadLastEnd  time.Time
-	noiseEMA    float64
-	bargeStreak int            // consecutive above-barge frames while gated
-	lastMicErr  atomic.Int64   // rate-limit mic→gemini error logs
+	noiseEMA    float64 // idle-room RMS floor
+	bargeStreak int     // consecutive above-barge frames while gated
+	lastMicErr  atomic.Int64
+	preroll     [][]byte // ring of recent idle frames (flushed on speech start)
 }
 
 // noteArrival tracks the gap between consecutive (unmuted) mic packets.
@@ -107,11 +118,11 @@ func (v *voiceSession) noteArrival() {
 	v.prevOK.Store(true)
 }
 
-// noteMic records level stats for a PCM16 LE mic frame and returns its peak.
-func (v *voiceSession) noteMic(pcm []byte) int64 {
+// noteMic records level stats for a PCM16 LE mic frame and returns peak + RMS.
+func (v *voiceSession) noteMic(pcm []byte) (peak, rms int64) {
 	v.micFrames.Add(1)
 	v.micBytes.Add(int64(len(pcm)))
-	var peak, sumSq int64
+	var sumSq int64
 	n := len(pcm) / 2
 	for i := 0; i < n; i++ {
 		s := int64(int16(uint16(pcm[2*i]) | uint16(pcm[2*i+1])<<8))
@@ -131,13 +142,35 @@ func (v *voiceSession) noteMic(pcm []byte) int64 {
 	}
 	v.micSumSq.Add(sumSq)
 	v.micSamples.Add(int64(n))
-	return peak
+	if n > 0 {
+		rms = int64(math.Sqrt(float64(sumSq) / float64(n)))
+	}
+	return peak, rms
 }
 
-// hangThreshold is the level that keeps an utterance open. Absolute vadHangPeak
-// alone was too low vs desk noise (~3–4k), so VAD never saw "silence" for 10–14s.
-func (v *voiceSession) hangThreshold() float64 {
-	h := v.noiseEMA * 1.4
+func (v *voiceSession) learnNoise(rms float64) {
+	if v.noiseEMA < 1 {
+		v.noiseEMA = rms
+		return
+	}
+	v.noiseEMA = 0.95*v.noiseEMA + 0.05*rms
+}
+
+// hangThresholdRMS keeps an utterance open from energy, not a single spike.
+func (v *voiceSession) hangThresholdRMS() float64 {
+	h := v.noiseEMA * 1.45
+	if h < vadHangRMS {
+		h = vadHangRMS
+	}
+	if h > vadHangRMSMax {
+		h = vadHangRMSMax
+	}
+	return h
+}
+
+// hangThresholdPeak is a secondary hang assist for very peaky speech.
+func (v *voiceSession) hangThresholdPeak() float64 {
+	h := v.noiseEMA * 2.8
 	if h < vadHangPeak {
 		h = vadHangPeak
 	}
@@ -147,19 +180,47 @@ func (v *voiceSession) hangThreshold() float64 {
 	return h
 }
 
-// isSpeech classifies a mic frame. Starts require vadStartPeak; hang is adaptive.
-func (v *voiceSession) isSpeech(peak int64) bool {
-	p := float64(peak)
-	if !v.vadTalking {
-		if v.noiseEMA < 1 {
-			v.noiseEMA = p
-		} else if p < vadStartPeak {
-			// Only learn the floor from non-speech frames.
-			v.noiseEMA = 0.96*v.noiseEMA + 0.04*p
-		}
-		return p >= vadStartPeak
+// startThresholdRMS adapts to desk noise so soft speech still opens a turn.
+func (v *voiceSession) startThresholdRMS() float64 {
+	h := v.noiseEMA * 2.1
+	if h < vadStartRMS {
+		h = vadStartRMS
 	}
-	return p >= v.hangThreshold()
+	if h > vadStartRMSMax {
+		h = vadStartRMSMax
+	}
+	return h
+}
+
+// isSpeech classifies a mic frame. Starts on RMS (or plosive peak); hang is adaptive.
+func (v *voiceSession) isSpeech(peak, rms int64) bool {
+	r, p := float64(rms), float64(peak)
+	if !v.vadTalking {
+		start := v.startThresholdRMS()
+		if r < start && p < vadStartPeak {
+			v.learnNoise(r)
+			return false
+		}
+		return true
+	}
+	return r >= v.hangThresholdRMS() || p >= v.hangThresholdPeak()
+}
+
+func (v *voiceSession) pushPreroll(pcm []byte) {
+	if len(pcm) == 0 {
+		return
+	}
+	cp := append([]byte(nil), pcm...)
+	v.preroll = append(v.preroll, cp)
+	if len(v.preroll) > prerollMaxFrames {
+		v.preroll = v.preroll[len(v.preroll)-prerollMaxFrames:]
+	}
+}
+
+func (v *voiceSession) takePreroll() [][]byte {
+	out := v.preroll
+	v.preroll = nil
+	return out
 }
 
 func (v *voiceSession) clearAwaitReply() {
@@ -234,20 +295,17 @@ func (v *voiceSession) armIdleGate(now time.Time, deviceID string, utteranceMS i
 	}
 }
 
-// noteSpeech: after a long pause, gate idle mic only (Gemini owns turn-end).
-func (v *voiceSession) noteSpeech(peak int64, deviceID string) {
+// noteSpeech updates VAD state. Returns true when an utterance just opened
+// (caller should flush preroll so word onsets are not lost).
+func (v *voiceSession) noteSpeech(peak, rms int64, deviceID string) bool {
 	now := time.Now()
 	if !v.vadTalking && now.UnixNano() < v.speakUntil.Load()+int64(vadPostPlay) {
-		if peak < int64(vadStartPeak) {
-			if v.noiseEMA < 1 {
-				v.noiseEMA = float64(peak)
-			} else {
-				v.noiseEMA = 0.96*v.noiseEMA + 0.04*float64(peak)
-			}
+		if float64(rms) < v.startThresholdRMS() && float64(peak) < vadStartPeak {
+			v.learnNoise(float64(rms))
 		}
-		return
+		return false
 	}
-	if v.isSpeech(peak) {
+	if v.isSpeech(peak, rms) {
 		v.lastLoud.Store(now.UnixNano())
 		v.vadLastLoud = now
 		v.replyPending.Store(true)
@@ -255,25 +313,30 @@ func (v *voiceSession) noteSpeech(peak int64, deviceID string) {
 			v.vadTalking = true
 			v.vadEnded = false
 			v.vadSpeechAt = now
-			log.Printf("voice %s: speech level (peak=%d noise=%.0f)", deviceID, peak, v.noiseEMA)
+			log.Printf("voice %s: speech level (peak=%d rms=%d noise=%.0f)",
+				deviceID, peak, rms, v.noiseEMA)
+			return true
 		}
-		return
+		return false
 	}
 	if !v.vadTalking || v.vadEnded {
-		return
+		return false
 	}
 	if now.Sub(v.vadSpeechAt) < vadMinSpeech || now.Sub(v.vadLastLoud) < vadEndSilence {
-		return
+		return false
 	}
 	if !v.vadLastEnd.IsZero() && now.Sub(v.vadLastEnd) < vadEndDebounce {
-		return
+		return false
 	}
 	v.armIdleGate(now, deviceID, now.Sub(v.vadSpeechAt).Milliseconds())
+	v.preroll = nil
+	return false
 }
 
 func (v *voiceSession) resetVAD() {
 	v.vadTalking = false
 	v.vadEnded = false
+	v.preroll = nil
 }
 
 // logStats prints one diagnostic line per interval while the session is open.
@@ -619,29 +682,29 @@ func (d *deviceConn) setMicTx(enable bool) {
 }
 
 // forwardMic relays robot PCM16 @16 kHz to Gemini (half-duplex while Nemo speaks).
-// Idle room tone is NEVER uploaded — it starved Gemini writes (i/o timeout storms)
-// and delayed turn-end. Only in-utterance frames go up; EOS ends the turn.
+// Idle room tone is held in a short preroll (not uploaded) so word onsets survive
+// VAD open; only in-utterance frames go to Gemini, then EOS ends the turn.
 func (h *Hub) forwardMic(d *deviceConn, vs *voiceSession, pcm []byte) {
 	if vs == nil || vs.gs == nil {
 		return
 	}
 	if vs.micMuted() {
 		vs.micMuted_.Add(1)
+		vs.preroll = nil
 		return
 	}
-	peak := vs.noteMic(pcm)
+	peak, rms := vs.noteMic(pcm)
 	wasAwait := vs.awaitReplyUntil.Load() != 0
 	if vs.holdIdleMic(peak, d.id) {
 		vs.micMuted_.Add(1)
+		vs.preroll = nil
 		return
 	}
 
-	vs.noteSpeech(peak, d.id)
+	justStarted := vs.noteSpeech(peak, rms, d.id)
 	nowAwait := vs.awaitReplyUntil.Load() != 0
-	// Tell the ESP to stop mic uplink while we await — otherwise noise TX fights
-	// speaker downlink and transport_poll_write kills the websocket.
-	// After EOS: stop ESP mic uplink so noise does not fight the reply downlink.
-	// Re-enable on barge-in (await cleared) so continued speech still flows.
+	// Server is the sole mic_tx owner: stop ESP uplink after EOS so noise does not
+	// fight reply downlink; reopen on barge-in.
 	if !wasAwait && nowAwait {
 		d.setMicTx(false)
 		if vs.thinkAnnounced.CompareAndSwap(false, true) {
@@ -652,21 +715,32 @@ func (h *Hub) forwardMic(d *deviceConn, vs *voiceSession, pcm []byte) {
 		d.setMicTx(true)
 	}
 
-	// Awaiting reply after EOS, or idle between turns: drop.
-	if nowAwait || !vs.vadTalking {
+	if nowAwait {
+		vs.micMuted_.Add(1)
+		return
+	}
+	if !vs.vadTalking {
+		vs.pushPreroll(pcm)
 		vs.micMuted_.Add(1)
 		return
 	}
 
 	vs.noteArrival()
-	if err := vs.gs.SendAudio(pcm); err != nil {
-		now := time.Now().UnixNano()
-		prev := vs.lastMicErr.Swap(now)
-		if now-prev > int64(2*time.Second) {
-			log.Printf("device %s mic->gemini: %v", d.id, err)
+	send := func(frame []byte) {
+		if err := vs.gs.SendAudio(frame); err != nil {
+			now := time.Now().UnixNano()
+			prev := vs.lastMicErr.Swap(now)
+			if now-prev > int64(2*time.Second) {
+				log.Printf("device %s mic->gemini: %v", d.id, err)
+			}
 		}
-		return
 	}
+	if justStarted {
+		for _, frame := range vs.takePreroll() {
+			send(frame)
+		}
+	}
+	send(pcm)
 }
 
 func (h *Hub) startVoice(d *deviceConn) {

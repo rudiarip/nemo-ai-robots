@@ -220,9 +220,9 @@ static void update_clock_from_sntp(void)
 static void mic_stream_task(void *arg)
 {
     (void)arg;
-    /* Upload in 3 x 20 ms = 60 ms packets (~17 sends/s): fewer TLS records through
-     * Cloudflare/Caddy than 40 ms framing, at a small latency cost. */
-    const int samples = ((NEMO_MIC_RATE_HZ * NEMO_PCM_CHUNK_MS) / 1000) * 3;
+    /* Upload in 2 x 20 ms = 40 ms packets: lower onset latency on LAN; still fewer
+     * WS frames than raw 20 ms. */
+    const int samples = ((NEMO_MIC_RATE_HZ * NEMO_PCM_CHUNK_MS) / 1000) * 2;
     int16_t *buf = calloc((size_t)samples, sizeof(int16_t));
     if (!buf) {
         vTaskDelete(NULL);
@@ -233,7 +233,7 @@ static void mic_stream_task(void *arg)
     int max_send_ms = 0; /* slowest esp_websocket send: >100 ms means the network is the bottleneck */
     int64_t last_log = now_ms();
 
-    int filled = 0; /* samples collected toward the next full 20 ms frame */
+    int filled = 0; /* samples collected toward the next full packet */
 
     while (1) {
         if (audio_capture_enabled() && ws_client_session_active()) {
@@ -250,8 +250,12 @@ static void mic_stream_task(void *arg)
                 }
                 filled += n;
                 if (!ws_client_mic_tx_allowed()) {
-                    /* Half-duplex / server mic_tx / backoff: do not call send_bin. */
-                    filled = 0;
+                    /* Keep one fresh packet ready — never wipe mid-packet (that made
+                     * gap_max multi-second when mic_tx flipped back on). */
+                    if (filled >= samples) {
+                        memmove(buf, buf + (filled - samples), (size_t)samples * sizeof(int16_t));
+                        filled = samples;
+                    }
                 } else if (filled >= samples) {
                     int64_t t0 = now_ms();
                     int sent = ws_client_send_pcm((const uint8_t *)buf, filled * (int)sizeof(int16_t));
@@ -261,11 +265,12 @@ static void mic_stream_task(void *arg)
                     }
                     if (sent >= 0) {
                         send_ok++;
+                        filled = 0;
                     } else {
                         send_fail++;
+                        /* Keep the packet; retry next loop after a short yield. */
                         vTaskDelay(1);
                     }
-                    filled = 0;
                 }
             } else {
                 read_empty++;
