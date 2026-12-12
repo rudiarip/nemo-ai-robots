@@ -228,3 +228,94 @@ func TestHubVoiceWithoutKey(t *testing.T) {
 		t.Fatalf("expected error + session_end_ack, err=%v end=%v", sawErr, sawEnd)
 	}
 }
+
+func TestHubWatchdogUnblocksStuckThinking(t *testing.T) {
+	store, err := db.Open(filepath.Join(t.TempDir(), "nemo.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.CreateDeviceWithID("dev1", "desk", "tok123"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fake Gemini that never replies after setupComplete.
+	up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	gsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		var m map[string]any
+		if c.ReadJSON(&m) != nil {
+			return
+		}
+		_ = c.WriteJSON(map[string]any{"setupComplete": map[string]any{}})
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer gsrv.Close()
+
+	g := gemini.New("k", "m")
+	g.LiveURL = "ws" + strings.TrimPrefix(gsrv.URL, "http")
+	hub := NewHub(store)
+	hub.EnableVoice(g, nil)
+	hsrv := httptest.NewServer(http.HandlerFunc(hub.HandleDevice))
+	defer hsrv.Close()
+
+	dev, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(hsrv.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dev.Close()
+
+	_ = dev.WriteJSON(map[string]string{"type": "auth", "token": "tok123"})
+	_ = dev.WriteJSON(map[string]string{"type": "session_start"})
+
+	// Wait for session_start_ack + initial listening.
+	for i := 0; i < 3; i++ {
+		_ = dev.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var m map[string]any
+		if err := dev.ReadJSON(&m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Simulate an expired awaitReplyUntil while ESP32 has mic_tx=false.
+	hub.mu.RLock()
+	d := hub.online["dev1"]
+	hub.mu.RUnlock()
+	vs := d.session()
+	if vs == nil {
+		t.Fatal("expected active voice session")
+	}
+	vs.replyPending.Store(true)
+	vs.thinkAnnounced.Store(true)
+	vs.awaitReplyUntil.Store(time.Now().Add(-time.Second).UnixNano())
+
+	if !hub.checkAwaitTimeout(d, vs, time.Now()) {
+		t.Fatal("watchdog should have triggered")
+	}
+
+	var sawMicOn, sawListening bool
+	for i := 0; i < 2; i++ {
+		_ = dev.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var m map[string]any
+		if err := dev.ReadJSON(&m); err != nil {
+			t.Fatal(err)
+		}
+		if m["type"] == "mic_tx" && m["enable"] == true {
+			sawMicOn = true
+		}
+		if m["type"] == "voice_state" && m["state"] == "listening" {
+			sawListening = true
+		}
+	}
+	if !sawMicOn || !sawListening {
+		t.Fatalf("watchdog did not reopen mic & listening: micOn=%v listening=%v", sawMicOn, sawListening)
+	}
+}

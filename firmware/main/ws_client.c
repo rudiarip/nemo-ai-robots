@@ -115,6 +115,8 @@ static void handle_json(const char *text, int len)
     } else if (strcmp(type->valuestring, "session_end_ack") == 0) {
         s_session = false;
         s_mic_tx = false;
+        audio_set_capture_enabled(false);
+        audio_flush();
         ESP_LOGI(TAG, "session_end_ack");
     } else if (strcmp(type->valuestring, "mic_tx") == 0) {
         const cJSON *en = cJSON_GetObjectItem(root, "enable");
@@ -172,6 +174,8 @@ static void ws_event(void *handler_args, esp_event_base_t base, int32_t event_id
         s_authed = false;
         s_session = false;
         s_mic_tx = false;
+        audio_set_capture_enabled(false);
+        audio_flush();
         break;
     case WEBSOCKET_EVENT_DATA:
         if (data->op_code == 0x1 && data->data_ptr && data->data_len > 0) {

@@ -61,11 +61,22 @@ const (
 	prerollMaxFrames = 5
 )
 
+type playItem struct {
+	pcm     []byte
+	turnEnd bool
+}
+
 type voiceSession struct {
-	gs         *gemini.LiveSession
-	ch         chan []byte
-	micCh      chan []byte // async mic→Gemini; keeps device WS reader non-blocking
-	cancel     context.CancelFunc
+	gsMu         sync.RWMutex
+	gs           *gemini.LiveSession
+	resumeMu     sync.Mutex
+	resumeHandle string
+	resuming     atomic.Bool
+
+	ch      chan playItem
+	flushCh chan struct{} // signalled by flushPlayback to wake pacer waits
+	micCh   chan []byte   // async mic→Gemini; keeps device WS reader non-blocking
+	cancel  context.CancelFunc
 	speakUntil atomic.Int64 // unix nano; mic muted until then
 
 	// diagnostics (reset every log tick)
@@ -79,11 +90,11 @@ type voiceSession struct {
 	sentFrames atomic.Int64 // audio frames written to the robot
 
 	// reply latency: frozen at local end-of-speech when possible
-	lastLoud       atomic.Int64 // unix nano
-	vadEndedAt     atomic.Int64
-	replyPending   atomic.Bool
-	speakAnnounced atomic.Bool
-	thinkAnnounced atomic.Bool
+	lastLoud        atomic.Int64 // unix nano
+	vadEndedAt      atomic.Int64
+	replyPending    atomic.Bool
+	speakAnnounced  atomic.Bool
+	thinkAnnounced  atomic.Bool
 	awaitReplyUntil atomic.Int64 // unix nano; drop idle mic until reply
 
 	// mic arrival jitter: largest gap between consecutive mic packets (ms, per log tick)
@@ -91,6 +102,8 @@ type voiceSession struct {
 	prevOK  atomic.Bool  // lastArr is valid (reset when Nemo speaks)
 	maxGap  atomic.Int64
 
+	// vadMu guards all mutable VAD fields accessed across runMicPump and Gemini callbacks.
+	vadMu       sync.Mutex
 	vadTalking  bool
 	vadEnded    bool
 	vadSpeechAt time.Time
@@ -100,6 +113,30 @@ type voiceSession struct {
 	bargeStreak int     // consecutive above-barge frames while gated
 	lastMicErr  atomic.Int64
 	preroll     [][]byte // ring of recent idle frames (flushed on speech start)
+}
+
+func (v *voiceSession) getGS() *gemini.LiveSession {
+	v.gsMu.RLock()
+	defer v.gsMu.RUnlock()
+	return v.gs
+}
+
+func (v *voiceSession) setGS(gs *gemini.LiveSession) {
+	v.gsMu.Lock()
+	v.gs = gs
+	v.gsMu.Unlock()
+}
+
+func (v *voiceSession) setResumeHandle(h string) {
+	v.resumeMu.Lock()
+	v.resumeHandle = h
+	v.resumeMu.Unlock()
+}
+
+func (v *voiceSession) getResumeHandle() string {
+	v.resumeMu.Lock()
+	defer v.resumeMu.Unlock()
+	return v.resumeHandle
 }
 
 // noteArrival tracks the gap between consecutive (unmuted) mic packets.
@@ -194,6 +231,12 @@ func (v *voiceSession) startThresholdRMS() float64 {
 
 // isSpeech classifies a mic frame. Starts on RMS (or plosive peak); hang is adaptive.
 func (v *voiceSession) isSpeech(peak, rms int64) bool {
+	v.vadMu.Lock()
+	defer v.vadMu.Unlock()
+	return v.isSpeechLocked(peak, rms)
+}
+
+func (v *voiceSession) isSpeechLocked(peak, rms int64) bool {
 	r, p := float64(rms), float64(peak)
 	if !v.vadTalking {
 		start := v.startThresholdRMS()
@@ -211,34 +254,55 @@ func (v *voiceSession) pushPreroll(pcm []byte) {
 		return
 	}
 	cp := append([]byte(nil), pcm...)
+	v.vadMu.Lock()
 	v.preroll = append(v.preroll, cp)
 	if len(v.preroll) > prerollMaxFrames {
 		v.preroll = v.preroll[len(v.preroll)-prerollMaxFrames:]
 	}
+	v.vadMu.Unlock()
+}
+
+func (v *voiceSession) clearPreroll() {
+	v.vadMu.Lock()
+	v.preroll = nil
+	v.vadMu.Unlock()
 }
 
 func (v *voiceSession) takePreroll() [][]byte {
+	v.vadMu.Lock()
 	out := v.preroll
 	v.preroll = nil
+	v.vadMu.Unlock()
 	return out
+}
+
+func (v *voiceSession) isTalking() bool {
+	v.vadMu.Lock()
+	defer v.vadMu.Unlock()
+	return v.vadTalking
 }
 
 func (v *voiceSession) clearAwaitReply() {
 	v.awaitReplyUntil.Store(0)
+	v.vadMu.Lock()
 	v.bargeStreak = 0
+	v.vadMu.Unlock()
 }
 
 // holdIdleMic drops quiet frames after end-of-speech so noise cannot barge-in
-// while Gemini generates. Reopen only on sustained/hard barge — soft ~8k tails
-// were thrashing EOS↔resume and stalling replies.
+// while Gemini generates. Reopen on sustained/hard barge or once awaitReplyUntil expires.
 func (v *voiceSession) holdIdleMic(peak int64, deviceID string) bool {
 	until := v.awaitReplyUntil.Load()
 	if until == 0 {
+		v.vadMu.Lock()
 		v.bargeStreak = 0
+		v.vadMu.Unlock()
 		return false
 	}
 	now := time.Now()
 	p := float64(peak)
+
+	v.vadMu.Lock()
 	sinceEnd := now.Sub(v.vadLastEnd)
 	hard := p >= vadHardBarge && sinceEnd >= 300*time.Millisecond
 	soft := p >= vadBargePeak && sinceEnd >= vadEosLockout
@@ -252,28 +316,30 @@ func (v *voiceSession) holdIdleMic(peak int64, deviceID string) bool {
 			v.bargeStreak = 0
 			v.awaitReplyUntil.Store(0)
 			v.vadEnded = false
+			v.vadMu.Unlock()
 			log.Printf("voice %s: resume mic (barge peak=%d hard=%v)", deviceID, peak, hard)
 			return false
 		}
+		v.vadMu.Unlock()
 		return true
 	}
 	v.bargeStreak = 0
 
 	nowNano := now.UnixNano()
 	if nowNano >= until {
-		if v.replyPending.Load() {
-			v.awaitReplyUntil.Store(nowNano + int64(vadAwaitReply))
-			log.Printf("voice %s: keep idle-gate (awaiting reply, skip noise flood)", deviceID)
-			return true
-		}
 		v.awaitReplyUntil.Store(0)
-		log.Printf("voice %s: resume mic (await-reply done)", deviceID)
+		v.replyPending.Store(false)
+		v.thinkAnnounced.Store(false)
+		v.vadEnded = false
+		v.vadMu.Unlock()
+		log.Printf("voice %s: resume mic (await-reply timeout)", deviceID)
 		return false
 	}
+	v.vadMu.Unlock()
 	return true
 }
 
-func (v *voiceSession) armIdleGate(now time.Time, deviceID string, utteranceMS int64) {
+func (v *voiceSession) armIdleGateLocked(now time.Time, deviceID string, utteranceMS int64) *gemini.LiveSession {
 	v.vadEnded = true
 	v.vadTalking = false
 	v.bargeStreak = 0
@@ -281,8 +347,57 @@ func (v *voiceSession) armIdleGate(now time.Time, deviceID string, utteranceMS i
 	v.replyPending.Store(true)
 	v.vadLastEnd = now
 	v.awaitReplyUntil.Store(now.Add(vadAwaitReply).UnixNano())
-	if v.gs != nil {
-		if err := v.gs.SendAudioStreamEnd(); err != nil {
+	return v.getGS()
+}
+
+// noteSpeech updates VAD state. Returns true when an utterance just opened
+// (caller should flush preroll so word onsets are not lost).
+func (v *voiceSession) noteSpeech(peak, rms int64, deviceID string) bool {
+	now := time.Now()
+	v.vadMu.Lock()
+	if !v.vadTalking && now.UnixNano() < v.speakUntil.Load()+int64(vadPostPlay) {
+		if float64(rms) < v.startThresholdRMS() && float64(peak) < vadStartPeak {
+			v.learnNoise(float64(rms))
+		}
+		v.vadMu.Unlock()
+		return false
+	}
+	if v.isSpeechLocked(peak, rms) {
+		v.lastLoud.Store(now.UnixNano())
+		v.vadLastLoud = now
+		v.replyPending.Store(true)
+		if !v.vadTalking {
+			v.vadTalking = true
+			v.vadEnded = false
+			v.vadSpeechAt = now
+			noise := v.noiseEMA
+			v.vadMu.Unlock()
+			log.Printf("voice %s: speech level (peak=%d rms=%d noise=%.0f)",
+				deviceID, peak, rms, noise)
+			return true
+		}
+		v.vadMu.Unlock()
+		return false
+	}
+	if !v.vadTalking || v.vadEnded {
+		v.vadMu.Unlock()
+		return false
+	}
+	if now.Sub(v.vadSpeechAt) < vadMinSpeech || now.Sub(v.vadLastLoud) < vadEndSilence {
+		v.vadMu.Unlock()
+		return false
+	}
+	if !v.vadLastEnd.IsZero() && now.Sub(v.vadLastEnd) < vadEndDebounce {
+		v.vadMu.Unlock()
+		return false
+	}
+	utteranceMS := now.Sub(v.vadSpeechAt).Milliseconds()
+	gs := v.armIdleGateLocked(now, deviceID, utteranceMS)
+	v.preroll = nil
+	v.vadMu.Unlock()
+
+	if gs != nil {
+		if err := gs.SendAudioStreamEnd(); err != nil {
 			log.Printf("voice %s: audioStreamEnd FAILED after %d ms speech: %v",
 				deviceID, utteranceMS, err)
 		} else {
@@ -293,50 +408,15 @@ func (v *voiceSession) armIdleGate(now time.Time, deviceID string, utteranceMS i
 		log.Printf("voice %s: local silence (%d ms) -> idle gate (no session)",
 			deviceID, utteranceMS)
 	}
-}
-
-// noteSpeech updates VAD state. Returns true when an utterance just opened
-// (caller should flush preroll so word onsets are not lost).
-func (v *voiceSession) noteSpeech(peak, rms int64, deviceID string) bool {
-	now := time.Now()
-	if !v.vadTalking && now.UnixNano() < v.speakUntil.Load()+int64(vadPostPlay) {
-		if float64(rms) < v.startThresholdRMS() && float64(peak) < vadStartPeak {
-			v.learnNoise(float64(rms))
-		}
-		return false
-	}
-	if v.isSpeech(peak, rms) {
-		v.lastLoud.Store(now.UnixNano())
-		v.vadLastLoud = now
-		v.replyPending.Store(true)
-		if !v.vadTalking {
-			v.vadTalking = true
-			v.vadEnded = false
-			v.vadSpeechAt = now
-			log.Printf("voice %s: speech level (peak=%d rms=%d noise=%.0f)",
-				deviceID, peak, rms, v.noiseEMA)
-			return true
-		}
-		return false
-	}
-	if !v.vadTalking || v.vadEnded {
-		return false
-	}
-	if now.Sub(v.vadSpeechAt) < vadMinSpeech || now.Sub(v.vadLastLoud) < vadEndSilence {
-		return false
-	}
-	if !v.vadLastEnd.IsZero() && now.Sub(v.vadLastEnd) < vadEndDebounce {
-		return false
-	}
-	v.armIdleGate(now, deviceID, now.Sub(v.vadSpeechAt).Milliseconds())
-	v.preroll = nil
 	return false
 }
 
 func (v *voiceSession) resetVAD() {
+	v.vadMu.Lock()
 	v.vadTalking = false
 	v.vadEnded = false
 	v.preroll = nil
+	v.vadMu.Unlock()
 }
 
 // logStats prints one diagnostic line per interval while the session is open.
@@ -627,7 +707,12 @@ func (h *Hub) flushPlayback(d *deviceConn, vs *voiceSession, reason string) {
 		case <-vs.ch:
 			n++
 		default:
+			select {
+			case vs.flushCh <- struct{}{}:
+			default:
+			}
 			vs.speakUntil.Store(0)
+			vs.speakAnnounced.Store(false)
 			vs.resetVAD()
 			// After interrupt, keep idle gated if we still expect a reply — otherwise
 			// quiet PCM floods Gemini and latency explodes again.
@@ -635,6 +720,7 @@ func (h *Hub) flushPlayback(d *deviceConn, vs *voiceSession, reason string) {
 				vs.awaitReplyUntil.Store(time.Now().Add(vadAwaitReply).UnixNano())
 			} else {
 				vs.clearAwaitReply()
+				d.setMicTx(true)
 			}
 			_ = d.writeJSON(map[string]string{"type": "audio_flush"})
 			_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "listening"})
@@ -685,26 +771,30 @@ func (d *deviceConn) setMicTx(enable bool) {
 // Idle room tone is held in a short preroll (not uploaded) so word onsets survive
 // VAD open; only in-utterance frames go to Gemini, then EOS ends the turn.
 func (h *Hub) forwardMic(d *deviceConn, vs *voiceSession, pcm []byte) {
-	if vs == nil || vs.gs == nil {
+	if vs == nil {
+		return
+	}
+	gs := vs.getGS()
+	if gs == nil {
 		return
 	}
 	if vs.micMuted() {
 		vs.micMuted_.Add(1)
-		vs.preroll = nil
+		vs.clearPreroll()
 		return
 	}
 	peak, rms := vs.noteMic(pcm)
 	wasAwait := vs.awaitReplyUntil.Load() != 0
 	if vs.holdIdleMic(peak, d.id) {
 		vs.micMuted_.Add(1)
-		vs.preroll = nil
+		vs.clearPreroll()
 		return
 	}
 
 	justStarted := vs.noteSpeech(peak, rms, d.id)
 	nowAwait := vs.awaitReplyUntil.Load() != 0
 	// Server is the sole mic_tx owner: stop ESP uplink after EOS so noise does not
-	// fight reply downlink; reopen on barge-in.
+	// fight reply downlink; reopen on barge-in or watchdog timeout.
 	if !wasAwait && nowAwait {
 		d.setMicTx(false)
 		if vs.thinkAnnounced.CompareAndSwap(false, true) {
@@ -719,7 +809,7 @@ func (h *Hub) forwardMic(d *deviceConn, vs *voiceSession, pcm []byte) {
 		vs.micMuted_.Add(1)
 		return
 	}
-	if !vs.vadTalking {
+	if !vs.isTalking() {
 		vs.pushPreroll(pcm)
 		vs.micMuted_.Add(1)
 		return
@@ -727,7 +817,7 @@ func (h *Hub) forwardMic(d *deviceConn, vs *voiceSession, pcm []byte) {
 
 	vs.noteArrival()
 	send := func(frame []byte) {
-		if err := vs.gs.SendAudio(frame); err != nil {
+		if err := gs.SendAudio(frame); err != nil {
 			now := time.Now().UnixNano()
 			prev := vs.lastMicErr.Swap(now)
 			if now-prev > int64(2*time.Second) {
@@ -743,23 +833,23 @@ func (h *Hub) forwardMic(d *deviceConn, vs *voiceSession, pcm []byte) {
 	send(pcm)
 }
 
-func (h *Hub) startVoice(d *deviceConn) {
-	d.endVoice()
-
-	if h.gemini == nil || !h.gemini.Enabled() {
-		_ = d.writeJSON(map[string]string{"type": "error", "message": "GEMINI_API_KEY not configured"})
-		_ = d.writeJSON(map[string]string{"type": "session_end_ack"})
-		return
+func (h *Hub) voiceLocaleAndMemory(deviceID string) ([]string, string) {
+	var mem []string
+	tz := "Asia/Jakarta"
+	if h.store != nil {
+		mem = h.store.GetMemory(deviceID)
+		tz = h.store.GetSetting("timezone", tz)
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), maxVoiceSession)
-	vs := &voiceSession{
-		ch:     make(chan []byte, 512),
-		micCh:  make(chan []byte, 48), // ~2 s @ 40 ms frames; drop on overflow
-		cancel: cancel,
+	locale := gemini.LocalTimeHint(tz)
+	if h.weatherLoc != nil {
+		lat, lon := h.weatherLoc()
+		locale += fmt.Sprintf(" Lokasi cuaca terdaftar sekitar lat %.4f, lon %.4f.", lat, lon)
 	}
+	return mem, locale
+}
 
-	handlers := gemini.SessionHandlers{
+func (h *Hub) buildVoiceHandlers(ctx context.Context, d *deviceConn, vs *voiceSession, owner *atomic.Pointer[gemini.LiveSession]) gemini.SessionHandlers {
+	return gemini.SessionHandlers{
 		OnTranscript: func(input bool, text string) {
 			who := "nemo said"
 			if input {
@@ -776,12 +866,13 @@ func (h *Hub) startVoice(d *deviceConn) {
 			log.Printf("voice %s: turn complete", d.id)
 			vs.clearAwaitReply()
 			vs.replyPending.Store(false)
-			vs.speakAnnounced.Store(false)
 			vs.thinkAnnounced.Store(false)
-			_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "settle"})
-			// Re-open uplink after reply; ESP still blocks while play queue drains.
-			d.setMicTx(true)
-			_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "listening"})
+			// Defer settle + mic_tx(true) + listening until runPacer finishes
+			// streaming queued audio so OLED/mic do not flip while Nemo still speaks.
+			select {
+			case vs.ch <- playItem{turnEnd: true}:
+			case <-ctx.Done():
+			}
 		},
 		OnAudio: func(pcm []byte) {
 			vs.outBytes.Add(int64(len(pcm)))
@@ -805,7 +896,7 @@ func (h *Hub) startVoice(d *deviceConn) {
 			}
 			vs.speakUntil.Store(time.Now().Add(echoTail).UnixNano())
 			select {
-			case vs.ch <- pcm:
+			case vs.ch <- playItem{pcm: pcm}:
 			case <-ctx.Done():
 			}
 		},
@@ -816,7 +907,19 @@ func (h *Hub) startVoice(d *deviceConn) {
 			log.Printf("voice %s: tool %s %v", d.id, name, args)
 			return h.handleTool(d, name, args)
 		},
+		OnResumptionHandle: func(handle string) {
+			vs.setResumeHandle(handle)
+		},
+		OnGoAway: func(timeLeft string) {
+			go h.resumeVoice(ctx, d, vs)
+		},
 		OnClose: func(err error) {
+			// If this connection was already replaced by a seamless resume, ignore.
+			if owner != nil {
+				if o := owner.Load(); o != nil && vs.getGS() != o {
+					return
+				}
+			}
 			// Only react if this is still the active session (not user-ended).
 			d.mu.Lock()
 			current := d.vs == vs
@@ -824,7 +927,7 @@ func (h *Hub) startVoice(d *deviceConn) {
 				d.vs = nil
 			}
 			d.mu.Unlock()
-			cancel()
+			vs.cancel()
 			if !current {
 				return
 			}
@@ -836,17 +939,89 @@ func (h *Hub) startVoice(d *deviceConn) {
 			_ = d.writeJSON(map[string]string{"type": "session_end_ack"})
 		},
 	}
+}
 
-	mem := h.store.GetMemory(d.id)
-	tz := "Asia/Jakarta"
-	if h.store != nil {
-		tz = h.store.GetSetting("timezone", tz)
+// resumeVoice opens a fresh Gemini Live connection using the latest resumption
+// handle (triggered by GoAway) and swaps it in without ending the robot session.
+func (h *Hub) resumeVoice(ctx context.Context, d *deviceConn, vs *voiceSession) {
+	if !vs.resuming.CompareAndSwap(false, true) {
+		return
 	}
-	locale := gemini.LocalTimeHint(tz)
-	if h.weatherLoc != nil {
-		lat, lon := h.weatherLoc()
-		locale += fmt.Sprintf(" Lokasi cuaca terdaftar sekitar lat %.4f, lon %.4f.", lat, lon)
+	defer vs.resuming.Store(false)
+
+	handle := vs.getResumeHandle()
+	if handle == "" {
+		return
 	}
+	mem, locale := h.voiceLocaleAndMemory(d.id)
+	var newOwner atomic.Pointer[gemini.LiveSession]
+	handlers := h.buildVoiceHandlers(ctx, d, vs, &newOwner)
+	nextGS, err := h.gemini.StartSessionWithHandle(ctx, d.id, handlers, mem, locale, handle)
+	if err != nil {
+		log.Printf("voice %s: session resume failed: %v", d.id, err)
+		return
+	}
+	newOwner.Store(nextGS)
+	oldGS := vs.getGS()
+	vs.setGS(nextGS)
+	if oldGS != nil {
+		oldGS.Close()
+	}
+	log.Printf("voice %s: seamlessly resumed Gemini Live session", d.id)
+}
+
+// checkAwaitTimeout unblocks a session if Gemini fails to reply after EOS
+// while the ESP32 has mic_tx disabled.
+func (h *Hub) checkAwaitTimeout(d *deviceConn, vs *voiceSession, now time.Time) bool {
+	until := vs.awaitReplyUntil.Load()
+	if until == 0 || now.UnixNano() < until {
+		return false
+	}
+	if !vs.awaitReplyUntil.CompareAndSwap(until, 0) {
+		return false
+	}
+	vs.replyPending.Store(false)
+	vs.thinkAnnounced.Store(false)
+	vs.resetVAD()
+	log.Printf("voice %s: await-reply watchdog timeout -> resume mic", d.id)
+	d.setMicTx(true)
+	_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "listening"})
+	return true
+}
+
+func (h *Hub) runWatchdog(ctx context.Context, d *deviceConn, vs *voiceSession) {
+	t := time.NewTicker(500 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-t.C:
+			h.checkAwaitTimeout(d, vs, now)
+		}
+	}
+}
+
+func (h *Hub) startVoice(d *deviceConn) {
+	d.endVoice()
+
+	if h.gemini == nil || !h.gemini.Enabled() {
+		_ = d.writeJSON(map[string]string{"type": "error", "message": "GEMINI_API_KEY not configured"})
+		_ = d.writeJSON(map[string]string{"type": "session_end_ack"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), maxVoiceSession)
+	vs := &voiceSession{
+		ch:      make(chan playItem, 512),
+		flushCh: make(chan struct{}, 1),
+		micCh:   make(chan []byte, 48), // ~2 s @ 40 ms frames; drop on overflow
+		cancel:  cancel,
+	}
+
+	var owner atomic.Pointer[gemini.LiveSession]
+	handlers := h.buildVoiceHandlers(ctx, d, vs, &owner)
+	mem, locale := h.voiceLocaleAndMemory(d.id)
 	gs, err := h.gemini.StartSession(ctx, d.id, handlers, mem, locale)
 	if err != nil {
 		cancel()
@@ -855,7 +1030,8 @@ func (h *Hub) startVoice(d *deviceConn) {
 		_ = d.writeJSON(map[string]string{"type": "session_end_ack"})
 		return
 	}
-	vs.gs = gs
+	owner.Store(gs)
+	vs.setGS(gs)
 
 	d.mu.Lock()
 	d.vs = vs
@@ -863,10 +1039,13 @@ func (h *Hub) startVoice(d *deviceConn) {
 
 	go h.runPacer(ctx, d, vs)
 	go h.runMicPump(ctx, d, vs)
+	go h.runWatchdog(ctx, d, vs)
 	go vs.logStats(ctx, d.id)
 	go func() {
 		<-ctx.Done() // max duration or explicit end
-		gs.Close()
+		if cur := vs.getGS(); cur != nil {
+			cur.Close()
+		}
 	}()
 
 	_ = d.writeJSON(map[string]string{"type": "session_start_ack"})
@@ -882,22 +1061,55 @@ func (d *deviceConn) endVoice() {
 		return
 	}
 	vs.cancel()
-	if vs.gs != nil {
-		vs.gs.Close()
+	if gs := vs.getGS(); gs != nil {
+		gs.Close()
 	}
 }
 
 // runPacer sends model audio to the robot in 40 ms frames, staying ~playLead ahead
-// so the device jitter buffer rarely underruns (choppy speaker).
+// so the device jitter buffer rarely underruns (choppy speaker). When a turnEnd
+// sentinel arrives, it waits for playback to finish before announcing settle/listening.
 func (h *Hub) runPacer(ctx context.Context, d *deviceConn, vs *voiceSession) {
 	var playEnd time.Time
+	finishTurn := func() {
+		if wait := time.Until(playEnd); wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+			case <-vs.flushCh:
+				timer.Stop()
+				return
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			}
+		}
+		// If new audio already arrived, skip transitioning to listening.
+		if len(vs.ch) > 0 {
+			return
+		}
+		vs.speakAnnounced.Store(false)
+		_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "settle"})
+		// Re-open uplink after reply; ESP still blocks while play queue drains.
+		d.setMicTx(true)
+		_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "listening"})
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case chunk := <-vs.ch:
-			// Drain any immediately available chunks into one write burst so the
-			// robot prebuffer fills fast at the start of a reply.
+		case <-vs.flushCh:
+			playEnd = time.Time{}
+		case item := <-vs.ch:
+			if item.turnEnd {
+				finishTurn()
+				continue
+			}
+			chunk := item.pcm
+			// Drain any immediately available audio chunks into one write burst so
+			// the robot prebuffer fills fast at the start of a reply.
+			var sawTurnEnd bool
 			for {
 				for len(chunk) > 0 {
 					n := playFrameBytes
@@ -916,11 +1128,22 @@ func (h *Hub) runPacer(ctx context.Context, d *deviceConn, vs *voiceSession) {
 						playEnd = now
 					}
 					if ahead := playEnd.Sub(now); ahead > playLead {
+						timer := time.NewTimer(ahead - playLead)
 						select {
-						case <-time.After(ahead - playLead):
+						case <-timer.C:
+						case <-vs.flushCh:
+							timer.Stop()
+							playEnd = time.Time{}
+							chunk = nil
+							sawTurnEnd = false
+							break
 						case <-ctx.Done():
+							timer.Stop()
 							return
 						}
+					}
+					if len(part) == 0 || (chunk == nil && playEnd.IsZero()) {
+						break
 					}
 					playEnd = playEnd.Add(time.Duration(n/2) * time.Second / gemini.SpeakerSampleRate)
 					vs.speakUntil.Store(playEnd.Add(echoTail).UnixNano())
@@ -929,15 +1152,26 @@ func (h *Hub) runPacer(ctx context.Context, d *deviceConn, vs *voiceSession) {
 					}
 					vs.sentFrames.Add(1)
 				}
+				if playEnd.IsZero() {
+					break
+				}
 				select {
-				case chunk = <-vs.ch:
-					continue
+				case next := <-vs.ch:
+					if next.turnEnd {
+						sawTurnEnd = true
+						chunk = nil
+					} else {
+						chunk = next.pcm
+					}
 				default:
 					chunk = nil
 				}
 				if chunk == nil {
 					break
 				}
+			}
+			if sawTurnEnd {
+				finishTurn()
 			}
 		}
 	}

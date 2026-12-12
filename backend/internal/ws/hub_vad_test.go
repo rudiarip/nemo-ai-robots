@@ -75,18 +75,12 @@ func TestHoldIdleMic(t *testing.T) {
 	}
 }
 
-func TestHoldIdleMicKeepsGateOnTimeout(t *testing.T) {
+func TestHoldIdleMicReleasesOnTimeout(t *testing.T) {
 	v := &voiceSession{}
 	v.replyPending.Store(true)
 	v.vadLastEnd = time.Now().Add(-3 * time.Second) // past eos lockout
-	v.awaitReplyUntil.Store(time.Now().Add(-time.Second).UnixNano())
-	if !v.holdIdleMic(3500, "dev") {
-		t.Fatal("expired await with replyPending must keep holding (no noise flood)")
-	}
-	if v.awaitReplyUntil.Load() == 0 {
-		t.Fatal("deadline should refresh while still awaiting reply")
-	}
-	// Soft ~8k must NOT reopen (was thrashing EOS↔resume).
+	v.awaitReplyUntil.Store(time.Now().Add(5 * time.Second).UnixNano())
+	// Soft ~8k must NOT reopen while gate is active (was thrashing EOS↔resume).
 	for i := 0; i < 6; i++ {
 		if !v.holdIdleMic(8500, "dev") {
 			t.Fatal("peak 8500 must stay gated")
@@ -102,6 +96,15 @@ func TestHoldIdleMicKeepsGateOnTimeout(t *testing.T) {
 	}
 	if !opened {
 		t.Fatal("sustained soft barge must reopen")
+	}
+	// Expired awaitReplyUntil must release the gate so the robot never gets stuck in thinking.
+	v.replyPending.Store(true)
+	v.awaitReplyUntil.Store(time.Now().Add(-time.Second).UnixNano())
+	if v.holdIdleMic(3500, "dev") {
+		t.Fatal("expired awaitReplyUntil must release gate")
+	}
+	if v.awaitReplyUntil.Load() != 0 || v.replyPending.Load() {
+		t.Fatal("expired await must clear awaitReplyUntil and replyPending")
 	}
 }
 

@@ -18,21 +18,24 @@ static i2s_chan_handle_t s_tx;
 static bool s_ok;
 static bool s_capture;
 static QueueHandle_t s_play_q;
+static QueueHandle_t s_free_q;
+static uint8_t *s_play_pool; /* fixed pool: zero per-frame malloc/free fragmentation */
 static bool s_mic_ready;
 static int s_last_rx_err;
 static float s_dc_prev_x, s_dc_prev_y;
 
-typedef struct {
-    uint8_t *data;
-    size_t len;
-} play_msg_t;
-
 /* Jitter buffer for LAN (and mild Wi-Fi jitter). Smaller prebuffer = faster first
  * word; DMA silence (auto_clear) covers brief underruns without buzz. */
 #define PLAY_QUEUE_SLOTS 28      /* 28 x 40 ms ≈ 1.1 s */
+#define PLAY_SLOT_BYTES 1920     /* 40 ms @ 24 kHz PCM16 mono */
 #define PLAY_PREBUFFER_FRAMES 3  /* ~120 ms before first sample */
 #define PLAY_PREBUFFER_MAX_MS 200
 #define PLAY_TAIL_MS 280         /* keep mic TX off briefly after speech */
+
+typedef struct {
+    uint8_t slot;
+    uint16_t len;
+} play_msg_t;
 
 static volatile uint32_t s_last_play_tick;
 static volatile bool s_playing;
@@ -69,16 +72,19 @@ static void play_task(void *arg)
             first = 0;
             continue;
         }
-        if (!s_tx || !msg.data || !msg.len) {
-            free(msg.data);
+        if (!s_tx || !s_play_pool || msg.slot >= PLAY_QUEUE_SLOTS || !msg.len) {
+            if (msg.slot < PLAY_QUEUE_SLOTS) {
+                xQueueSend(s_free_q, &msg.slot, 0);
+            }
             continue;
         }
         s_playing = true;
         s_last_play_tick = xTaskGetTickCount();
         size_t written = 0;
-        i2s_channel_write(s_tx, msg.data, msg.len, &written, pdMS_TO_TICKS(500));
+        const uint8_t *buf = s_play_pool + ((size_t)msg.slot * PLAY_SLOT_BYTES);
+        i2s_channel_write(s_tx, buf, msg.len, &written, pdMS_TO_TICKS(500));
         s_last_play_tick = xTaskGetTickCount();
-        free(msg.data);
+        xQueueSend(s_free_q, &msg.slot, 0);
     }
 }
 
@@ -96,12 +102,14 @@ bool audio_playback_active(void)
 
 void audio_flush(void)
 {
-    if (!s_play_q) {
+    if (!s_play_q || !s_free_q) {
         return;
     }
     play_msg_t msg;
     while (xQueueReceive(s_play_q, &msg, 0) == pdTRUE) {
-        free(msg.data);
+        if (msg.slot < PLAY_QUEUE_SLOTS) {
+            xQueueSend(s_free_q, &msg.slot, 0);
+        }
     }
     s_playing = false;
     s_last_play_tick = 0;
@@ -110,6 +118,15 @@ void audio_flush(void)
 void audio_init(void)
 {
     s_play_q = xQueueCreate(PLAY_QUEUE_SLOTS, sizeof(play_msg_t));
+    s_free_q = xQueueCreate(PLAY_QUEUE_SLOTS, sizeof(uint8_t));
+    s_play_pool = calloc(PLAY_QUEUE_SLOTS, PLAY_SLOT_BYTES);
+    if (s_free_q && s_play_pool) {
+        for (uint8_t i = 0; i < PLAY_QUEUE_SLOTS; i++) {
+            xQueueSend(s_free_q, &i, 0);
+        }
+    } else {
+        ESP_LOGE(TAG, "failed to allocate %d B audio pool", PLAY_QUEUE_SLOTS * PLAY_SLOT_BYTES);
+    }
 
     i2s_chan_config_t rx_chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     i2s_chan_config_t tx_chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_1, I2S_ROLE_MASTER);
@@ -201,27 +218,32 @@ bool audio_capture_enabled(void)
 
 void audio_play_pcm(const uint8_t *data, size_t len)
 {
-    if (!s_ok || !data || !len || !s_play_q) {
+    if (!s_ok || !data || !len || !s_play_q || !s_free_q || !s_play_pool) {
         return;
     }
-    play_msg_t msg = {
-        .data = malloc(len),
-        .len = len,
-    };
-    if (!msg.data) {
-        return;
-    }
-    memcpy(msg.data, data, len);
-    /* Prefer waiting over dropping — a dropped frame is an audible hole. */
-    if (xQueueSend(s_play_q, &msg, pdMS_TO_TICKS(120)) != pdTRUE) {
-        /* Queue still full: drop oldest, then enqueue (keeps latency bounded). */
-        play_msg_t old;
-        if (xQueueReceive(s_play_q, &old, 0) == pdTRUE) {
-            free(old.data);
+    while (len > 0) {
+        size_t chunk = len > PLAY_SLOT_BYTES ? PLAY_SLOT_BYTES : len;
+        uint8_t slot = 0;
+        /* Prefer waiting over dropping — a dropped frame is an audible hole. */
+        if (xQueueReceive(s_free_q, &slot, pdMS_TO_TICKS(120)) != pdTRUE) {
+            /* Pool still full: reclaim oldest queued frame (keeps latency bounded). */
+            play_msg_t old;
+            if (xQueueReceive(s_play_q, &old, 0) != pdTRUE) {
+                return;
+            }
+            slot = old.slot;
         }
+        memcpy(s_play_pool + ((size_t)slot * PLAY_SLOT_BYTES), data, chunk);
+        play_msg_t msg = {
+            .slot = slot,
+            .len = (uint16_t)chunk,
+        };
         if (xQueueSend(s_play_q, &msg, 0) != pdTRUE) {
-            free(msg.data);
+            xQueueSend(s_free_q, &slot, 0);
+            return;
         }
+        data += chunk;
+        len -= chunk;
     }
 }
 

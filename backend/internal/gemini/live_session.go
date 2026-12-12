@@ -51,18 +51,29 @@ type SessionHandlers struct {
 	OnToolCall func(name string, args map[string]any) map[string]any
 	// OnTranscript delivers what Gemini heard (input=true) and what it said (input=false).
 	OnTranscript func(input bool, text string)
+	// OnResumptionHandle fires when Gemini issues a new session resumption handle.
+	OnResumptionHandle func(handle string)
+	// OnGoAway fires when Gemini warns the connection will close soon.
+	OnGoAway func(timeLeft string)
 	// OnClose fires once when the session ends (err == nil for a normal close).
 	OnClose func(err error)
 }
 
 // LiveSession is one duplex Gemini Live connection.
 type LiveSession struct {
-	deviceID string
-	conn     *websocket.Conn
-	wmu      sync.Mutex
-	h        SessionHandlers
-	once     sync.Once
-	done     chan struct{}
+	deviceID     string
+	conn         *websocket.Conn
+	wmu          sync.Mutex
+	h            SessionHandlers
+	once         sync.Once
+	done         chan struct{}
+	nonBlocking  bool
+	toolMu       sync.Mutex
+	cancelledIDs map[string]struct{}
+	resumeMu     sync.Mutex
+	resumeHandle string
+	writeErrMu   sync.Mutex
+	writeErr     error
 }
 
 func normalizeModel(m string) string {
@@ -172,57 +183,74 @@ func (c *LiveClient) liveURL() string {
 	return defaultLiveURL
 }
 
-func toolDeclarations() []map[string]any {
+func isNonBlockingTool(name string) bool {
+	switch name {
+	case "set_emotion", "remember_fact", "set_display_mode":
+		return true
+	default:
+		return false
+	}
+}
+
+func toolDeclarations(nonBlocking bool) []map[string]any {
+	decls := []map[string]any{
+		{
+			"name":        "set_emotion",
+			"description": "Ubah ekspresi wajah Nemo di layar OLED agar sesuai dengan suasana jawaban.",
+			"parameters": map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"emotion": map[string]any{
+						"type": "STRING",
+						"enum": []string{"happy", "sad", "surprised", "sleepy", "angry", "love", "suspicious", "dizzy"},
+					},
+				},
+				"required": []string{"emotion"},
+			},
+		},
+		{
+			"name":        "get_weather",
+			"description": "Ambil cuaca terkini di lokasi Nemo (suhu, kondisi, angin).",
+		},
+		{
+			"name":        "remember_fact",
+			"description": "Simpan fakta singkat tentang pengguna (nama, preferensi, kebiasaan) agar Nemo ingat di sesi berikutnya.",
+			"parameters": map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"fact": map[string]any{
+						"type":        "STRING",
+						"description": "Satu fakta singkat, mis. \"nama pengguna adalah Rudi\".",
+					},
+				},
+				"required": []string{"fact"},
+			},
+		},
+		{
+			"name":        "set_display_mode",
+			"description": "Ganti tampilan layar: face (wajah), clock (jam), atau weather (cuaca).",
+			"parameters": map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"mode": map[string]any{
+						"type": "STRING",
+						"enum": []string{"face", "clock", "weather"},
+					},
+				},
+				"required": []string{"mode"},
+			},
+		},
+	}
+	if nonBlocking {
+		for _, d := range decls {
+			if name, _ := d["name"].(string); isNonBlockingTool(name) {
+				d["behavior"] = "NON_BLOCKING"
+			}
+		}
+	}
 	return []map[string]any{
 		{
-			"functionDeclarations": []map[string]any{
-				{
-					"name":        "set_emotion",
-					"description": "Ubah ekspresi wajah Nemo di layar OLED agar sesuai dengan suasana jawaban.",
-					"parameters": map[string]any{
-						"type": "OBJECT",
-						"properties": map[string]any{
-							"emotion": map[string]any{
-								"type": "STRING",
-								"enum": []string{"happy", "sad", "surprised", "sleepy", "angry", "love", "suspicious", "dizzy"},
-							},
-						},
-						"required": []string{"emotion"},
-					},
-				},
-				{
-					"name":        "get_weather",
-					"description": "Ambil cuaca terkini di lokasi Nemo (suhu, kondisi, angin).",
-				},
-				{
-					"name":        "remember_fact",
-					"description": "Simpan fakta singkat tentang pengguna (nama, preferensi, kebiasaan) agar Nemo ingat di sesi berikutnya.",
-					"parameters": map[string]any{
-						"type": "OBJECT",
-						"properties": map[string]any{
-							"fact": map[string]any{
-								"type":        "STRING",
-								"description": "Satu fakta singkat, mis. \"nama pengguna adalah Rudi\".",
-							},
-						},
-						"required": []string{"fact"},
-					},
-				},
-				{
-					"name":        "set_display_mode",
-					"description": "Ganti tampilan layar: face (wajah), clock (jam), atau weather (cuaca).",
-					"parameters": map[string]any{
-						"type": "OBJECT",
-						"properties": map[string]any{
-							"mode": map[string]any{
-								"type": "STRING",
-								"enum": []string{"face", "clock", "weather"},
-							},
-						},
-						"required": []string{"mode"},
-					},
-				},
-			},
+			"functionDeclarations": decls,
 		},
 	}
 }
@@ -231,11 +259,17 @@ func toolDeclarations() []map[string]any {
 // If the configured model is rejected, it discovers a Live model available to
 // this API key and retries once (the choice is remembered and logged).
 func (c *LiveClient) StartSession(ctx context.Context, deviceID string, h SessionHandlers, memory []string, localeHint string) (*LiveSession, error) {
+	return c.StartSessionWithHandle(ctx, deviceID, h, memory, localeHint, "")
+}
+
+// StartSessionWithHandle opens a Gemini Live connection, optionally resuming a
+// previous session using resumeHandle.
+func (c *LiveClient) StartSessionWithHandle(ctx context.Context, deviceID string, h SessionHandlers, memory []string, localeHint, resumeHandle string) (*LiveSession, error) {
 	if !c.Enabled() {
 		return nil, fmt.Errorf("GEMINI_API_KEY not configured")
 	}
 	model := c.liveModel()
-	s, err := c.openSession(ctx, deviceID, model, h, memory, localeHint)
+	s, err := c.openSession(ctx, deviceID, model, h, memory, localeHint, resumeHandle)
 	if err == nil || !isModelError(err) {
 		return s, err
 	}
@@ -250,7 +284,7 @@ func (c *LiveClient) StartSession(ctx context.Context, deviceID string, h Sessio
 	if alt == "" || alt == model {
 		return nil, err
 	}
-	s, err2 := c.openSession(ctx, deviceID, alt, h, memory, localeHint)
+	s, err2 := c.openSession(ctx, deviceID, alt, h, memory, localeHint, resumeHandle)
 	if err2 != nil {
 		return nil, err2
 	}
@@ -309,25 +343,33 @@ func buildSystemPrompt(memory []string, localeHint string) string {
 	return p
 }
 
-// openSession asks for input/output transcripts (used for diagnostics) and
-// transparently retries without them if the model rejects those fields.
-func (c *LiveClient) openSession(ctx context.Context, deviceID, model string, h SessionHandlers, memory []string, localeHint string) (*LiveSession, error) {
-	// Most capable config first; degrade only when Gemini rejects the setup itself.
-	attempts := []struct {
-		transcribe, fastVAD bool
-		what                string
-	}{
-		{true, true, ""},
-		{true, false, "fast end-of-speech detection"},
-		{false, false, "transcripts"},
+type sessionSetupOpts struct {
+	thinkingZero bool
+	nonBlocking  bool
+	compression  bool
+	transcribe   bool
+	fastVAD      bool
+	what         string
+}
+
+// openSession asks for the most capable setup (low-latency thinkingBudget=0,
+// non-blocking tools, context compression, session resumption, transcripts, fast VAD)
+// and transparently degrades if the model rejects optional setup fields.
+func (c *LiveClient) openSession(ctx context.Context, deviceID, model string, h SessionHandlers, memory []string, localeHint, resumeHandle string) (*LiveSession, error) {
+	attempts := []sessionSetupOpts{
+		{thinkingZero: true, nonBlocking: true, compression: true, transcribe: true, fastVAD: true},
+		{thinkingZero: false, nonBlocking: true, compression: true, transcribe: true, fastVAD: true, what: "thinkingConfig"},
+		{thinkingZero: false, nonBlocking: false, compression: false, transcribe: true, fastVAD: true, what: "non-blocking tools & compression/resumption"},
+		{thinkingZero: false, nonBlocking: false, compression: false, transcribe: true, fastVAD: false, what: "fast end-of-speech detection"},
+		{thinkingZero: false, nonBlocking: false, compression: false, transcribe: false, fastVAD: false, what: "transcripts"},
 	}
 	var s *LiveSession
 	var err error
 	for i, a := range attempts {
 		if i > 0 {
-			log.Printf("gemini live: setup rejected (%v); retrying without %s", err, attempts[i].what)
+			log.Printf("gemini live: setup rejected (%v); retrying without %s", err, a.what)
 		}
-		s, err = c.openSessionOpts(ctx, deviceID, model, h, memory, localeHint, a.transcribe, a.fastVAD)
+		s, err = c.openSessionOpts(ctx, deviceID, model, h, memory, localeHint, resumeHandle, a)
 		if err == nil || isModelError(err) || !strings.Contains(err.Error(), "gemini setup failed") {
 			return s, err
 		}
@@ -335,7 +377,7 @@ func (c *LiveClient) openSession(ctx context.Context, deviceID, model string, h 
 	return s, err
 }
 
-func (c *LiveClient) openSessionOpts(ctx context.Context, deviceID, model string, h SessionHandlers, memory []string, localeHint string, transcribe, fastVAD bool) (*LiveSession, error) {
+func (c *LiveClient) openSessionOpts(ctx context.Context, deviceID, model string, h SessionHandlers, memory []string, localeHint, resumeHandle string, opts sessionSetupOpts) (*LiveSession, error) {
 	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
 	endpoint := c.liveURL()
 	if !strings.Contains(endpoint, "key=") {
@@ -353,24 +395,40 @@ func (c *LiveClient) openSessionOpts(ctx context.Context, deviceID, model string
 		return nil, fmt.Errorf("connect gemini live: %w", err)
 	}
 
+	genCfg := map[string]any{
+		"responseModalities": []string{"AUDIO"},
+	}
+	if opts.thinkingZero {
+		genCfg["thinkingConfig"] = map[string]any{
+			"thinkingBudget": 0,
+		}
+	}
 	setup := map[string]any{
 		"setup": map[string]any{
-			"model": model,
-			"generationConfig": map[string]any{
-				"responseModalities": []string{"AUDIO"},
-			},
+			"model":            model,
+			"generationConfig": genCfg,
 			"systemInstruction": map[string]any{
 				"parts": []map[string]string{{"text": buildSystemPrompt(memory, localeHint)}},
 			},
-			"tools": toolDeclarations(),
+			"tools": toolDeclarations(opts.nonBlocking),
 		},
 	}
 	inner := setup["setup"].(map[string]any)
-	if transcribe {
+	if opts.compression {
+		inner["contextWindowCompression"] = map[string]any{
+			"slidingWindow": map[string]any{},
+		}
+		sr := map[string]any{}
+		if strings.TrimSpace(resumeHandle) != "" {
+			sr["handle"] = strings.TrimSpace(resumeHandle)
+		}
+		inner["sessionResumption"] = sr
+	}
+	if opts.transcribe {
 		inner["inputAudioTranscription"] = map[string]any{}
 		inner["outputAudioTranscription"] = map[string]any{}
 	}
-	if fastVAD {
+	if opts.fastVAD {
 		// Hybrid VAD: local audioStreamEnd is primary. Gemini silence is a backup;
 		// prefix padding matches our ~200 ms preroll so onset audio is retained.
 		inner["realtimeInputConfig"] = map[string]any{
@@ -407,10 +465,26 @@ func (c *LiveClient) openSessionOpts(ctx context.Context, deviceID, model string
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 
-	s := &LiveSession{deviceID: deviceID, conn: conn, h: h, done: make(chan struct{})}
+	s := &LiveSession{
+		deviceID:     deviceID,
+		conn:         conn,
+		h:            h,
+		done:         make(chan struct{}),
+		nonBlocking:  opts.nonBlocking,
+		cancelledIDs: make(map[string]struct{}),
+		resumeHandle: strings.TrimSpace(resumeHandle),
+	}
 	go s.readLoop()
-	log.Printf("gemini live: session ready device=%s model=%s", deviceID, model)
+	go s.pingLoop()
+	log.Printf("gemini live: session ready device=%s model=%s nonBlocking=%v thinkingZero=%v",
+		deviceID, model, opts.nonBlocking, opts.thinkingZero)
 	return s, nil
+}
+
+type functionCall struct {
+	ID   string         `json:"id"`
+	Name string         `json:"name"`
+	Args map[string]any `json:"args"`
 }
 
 type serverMessage struct {
@@ -435,12 +509,128 @@ type serverMessage struct {
 		} `json:"outputTranscription"`
 	} `json:"serverContent"`
 	ToolCall *struct {
-		FunctionCalls []struct {
-			ID   string         `json:"id"`
-			Name string         `json:"name"`
-			Args map[string]any `json:"args"`
-		} `json:"functionCalls"`
+		FunctionCalls []functionCall `json:"functionCalls"`
 	} `json:"toolCall"`
+	ToolCallCancellation *struct {
+		IDs []string `json:"ids"`
+	} `json:"toolCallCancellation"`
+	SessionResumptionUpdate *struct {
+		NewHandle string `json:"newHandle"`
+		Resumable bool   `json:"resumable"`
+	} `json:"sessionResumptionUpdate"`
+	GoAway *struct {
+		TimeLeft string `json:"timeLeft"`
+	} `json:"goAway"`
+}
+
+// ResumptionHandle returns the latest resumption handle issued by Gemini (if any).
+func (s *LiveSession) ResumptionHandle() string {
+	s.resumeMu.Lock()
+	defer s.resumeMu.Unlock()
+	return s.resumeHandle
+}
+
+func (s *LiveSession) isCancelled(id string) bool {
+	if id == "" {
+		return false
+	}
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
+	_, ok := s.cancelledIDs[id]
+	return ok
+}
+
+func (s *LiveSession) clearCancelled(id string) {
+	if id == "" {
+		return
+	}
+	s.toolMu.Lock()
+	delete(s.cancelledIDs, id)
+	s.toolMu.Unlock()
+}
+
+func (s *LiveSession) runToolCalls(calls []functionCall) {
+	responses := make([]map[string]any, 0, len(calls))
+	for _, fc := range calls {
+		select {
+		case <-s.done:
+			return
+		default:
+		}
+		if s.isCancelled(fc.ID) {
+			s.clearCancelled(fc.ID)
+			continue
+		}
+		var out map[string]any
+		if s.h.OnToolCall != nil {
+			out = s.h.OnToolCall(fc.Name, fc.Args)
+		}
+		if s.isCancelled(fc.ID) {
+			s.clearCancelled(fc.ID)
+			continue
+		}
+		if out == nil {
+			out = map[string]any{"ok": true}
+		}
+		fr := map[string]any{
+			"id":       fc.ID,
+			"name":     fc.Name,
+			"response": out,
+		}
+		if s.nonBlocking && isNonBlockingTool(fc.Name) {
+			fr["scheduling"] = "SILENT"
+		}
+		responses = append(responses, fr)
+	}
+	if len(responses) == 0 {
+		return
+	}
+	select {
+	case <-s.done:
+		return
+	default:
+	}
+	if err := s.writeJSON(map[string]any{
+		"toolResponse": map[string]any{"functionResponses": responses},
+	}); err != nil {
+		s.abortWithErr(fmt.Errorf("toolResponse write: %w", err))
+	}
+}
+
+// abortWithErr closes a broken socket after a write error so readLoop exits
+// and triggers OnClose(err) instead of leaving a corrupted gorilla/websocket conn.
+func (s *LiveSession) abortWithErr(err error) {
+	s.writeErrMu.Lock()
+	if s.writeErr == nil {
+		s.writeErr = err
+	}
+	s.writeErrMu.Unlock()
+	s.conn.Close()
+}
+
+func (s *LiveSession) pingLoop() {
+	t := time.NewTicker(25 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.done:
+			return
+		case <-t.C:
+			s.wmu.Lock()
+			_ = s.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			err := s.conn.WriteMessage(websocket.PingMessage, nil)
+			s.wmu.Unlock()
+			if err != nil {
+				select {
+				case <-s.done:
+					return
+				default:
+					s.abortWithErr(fmt.Errorf("gemini keepalive ping: %w", err))
+					return
+				}
+			}
+		}
+	}
 }
 
 func (s *LiveSession) readLoop() {
@@ -462,7 +652,12 @@ func (s *LiveSession) readLoop() {
 			case <-s.done:
 				// closed locally — normal
 			default:
-				if !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+				s.writeErrMu.Lock()
+				werr := s.writeErr
+				s.writeErrMu.Unlock()
+				if werr != nil {
+					closeErr = werr
+				} else if !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
 					closeErr = err
 				}
 			}
@@ -471,6 +666,22 @@ func (s *LiveSession) readLoop() {
 		var m serverMessage
 		if err := json.Unmarshal(data, &m); err != nil {
 			continue
+		}
+
+		if u := m.SessionResumptionUpdate; u != nil && u.Resumable && u.NewHandle != "" {
+			s.resumeMu.Lock()
+			s.resumeHandle = u.NewHandle
+			s.resumeMu.Unlock()
+			if s.h.OnResumptionHandle != nil {
+				s.h.OnResumptionHandle(u.NewHandle)
+			}
+		}
+
+		if g := m.GoAway; g != nil {
+			log.Printf("gemini live: goAway device=%s timeLeft=%s", s.deviceID, g.TimeLeft)
+			if s.h.OnGoAway != nil {
+				s.h.OnGoAway(g.TimeLeft)
+			}
 		}
 
 		if sc := m.ServerContent; sc != nil {
@@ -504,30 +715,17 @@ func (s *LiveSession) readLoop() {
 			}
 		}
 
-		if m.ToolCall != nil {
-			responses := make([]map[string]any, 0, len(m.ToolCall.FunctionCalls))
-			for _, fc := range m.ToolCall.FunctionCalls {
-				var out map[string]any
-				if s.h.OnToolCall != nil {
-					out = s.h.OnToolCall(fc.Name, fc.Args)
-				}
-				if out == nil {
-					out = map[string]any{"ok": true}
-				}
-				responses = append(responses, map[string]any{
-					"id":       fc.ID,
-					"name":     fc.Name,
-					"response": out,
-				})
+		if c := m.ToolCallCancellation; c != nil && len(c.IDs) > 0 {
+			s.toolMu.Lock()
+			for _, id := range c.IDs {
+				s.cancelledIDs[id] = struct{}{}
 			}
-			if len(responses) > 0 {
-				if err := s.writeJSON(map[string]any{
-					"toolResponse": map[string]any{"functionResponses": responses},
-				}); err != nil {
-					closeErr = err
-					return
-				}
-			}
+			s.toolMu.Unlock()
+		}
+
+		if m.ToolCall != nil && len(m.ToolCall.FunctionCalls) > 0 {
+			calls := append([]functionCall(nil), m.ToolCall.FunctionCalls...)
+			go s.runToolCalls(calls)
 		}
 	}
 }
@@ -557,16 +755,20 @@ func (s *LiveSession) SendAudio(pcm []byte) error {
 		return errors.New("session closed")
 	default:
 	}
-	// Short deadline: a stuck Gemini socket must not block the mic pump (was 800ms
-	// × backlog → multi-second gaps and timeout storms).
-	return s.writeJSONDeadline(map[string]any{
+	// Bounded deadline: a failed write corrupts gorilla/websocket state, so abort
+	// the session cleanly instead of looping timeout storms.
+	err := s.writeJSONDeadline(map[string]any{
 		"realtimeInput": map[string]any{
 			"audio": map[string]any{
 				"data":     base64.StdEncoding.EncodeToString(pcm),
 				"mimeType": fmt.Sprintf("audio/pcm;rate=%d", MicSampleRate),
 			},
 		},
-	}, 250*time.Millisecond)
+	}, 1000*time.Millisecond)
+	if err != nil {
+		s.abortWithErr(fmt.Errorf("send audio: %w", err))
+	}
+	return err
 }
 
 // SendAudioStreamEnd tells Gemini the user finished speaking (hybrid VAD).
@@ -577,11 +779,15 @@ func (s *LiveSession) SendAudioStreamEnd() error {
 		return errors.New("session closed")
 	default:
 	}
-	return s.writeJSON(map[string]any{
+	err := s.writeJSON(map[string]any{
 		"realtimeInput": map[string]any{
 			"audioStreamEnd": true,
 		},
 	})
+	if err != nil {
+		s.abortWithErr(fmt.Errorf("send audioStreamEnd: %w", err))
+	}
+	return err
 }
 
 // Close ends the session (idempotent).
