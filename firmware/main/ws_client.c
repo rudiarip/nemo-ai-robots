@@ -20,6 +20,7 @@ static esp_websocket_client_handle_t s_client;
 static SemaphoreHandle_t s_send_mu; /* esp_websocket send APIs are not thread-safe */
 static bool s_authed;
 static bool s_session;
+static bool s_mic_tx = true; /* server/voice_state can gate uplink (avoid TX vs speaker RX) */
 static int64_t s_last_hb_ms;
 static int64_t s_mic_backoff_until_ms; /* after a slow TX, pause mic uplink so RX/audio can breathe */
 static ws_emotion_cb_t s_on_emotion;
@@ -109,10 +110,18 @@ static void handle_json(const char *text, int len)
         }
     } else if (strcmp(type->valuestring, "session_start_ack") == 0) {
         s_session = true;
+        s_mic_tx = true;
         ESP_LOGI(TAG, "session_start_ack");
     } else if (strcmp(type->valuestring, "session_end_ack") == 0) {
         s_session = false;
+        s_mic_tx = false;
         ESP_LOGI(TAG, "session_end_ack");
+    } else if (strcmp(type->valuestring, "mic_tx") == 0) {
+        const cJSON *en = cJSON_GetObjectItem(root, "enable");
+        if (cJSON_IsBool(en)) {
+            s_mic_tx = cJSON_IsTrue(en);
+            ESP_LOGI(TAG, "mic_tx %s", s_mic_tx ? "on" : "off");
+        }
     } else if (strcmp(type->valuestring, "audio_flush") == 0) {
         audio_flush();
         ESP_LOGI(TAG, "audio_flush (barge-in)");
@@ -121,14 +130,19 @@ static void handle_json(const char *text, int len)
         if (cJSON_IsString(st)) {
             if (strcmp(st->valuestring, "listening") == 0) {
                 oled_set_voice_state(OLED_VOICE_LISTEN);
+                s_mic_tx = true;
             } else if (strcmp(st->valuestring, "thinking") == 0) {
                 oled_set_voice_state(OLED_VOICE_THINK);
+                s_mic_tx = false; /* stop uplink while awaiting Gemini */
             } else if (strcmp(st->valuestring, "speaking") == 0) {
                 oled_set_voice_state(OLED_VOICE_SPEAK);
+                s_mic_tx = false;
             } else if (strcmp(st->valuestring, "settle") == 0) {
                 oled_set_voice_state(OLED_VOICE_SETTLE);
+                s_mic_tx = false;
             } else if (strcmp(st->valuestring, "idle") == 0) {
                 oled_set_voice_state(OLED_VOICE_OFF);
+                s_mic_tx = false;
             }
         }
     } else if (strcmp(type->valuestring, "error") == 0) {
@@ -160,6 +174,7 @@ static void ws_event(void *handler_args, esp_event_base_t base, int32_t event_id
         ESP_LOGW(TAG, "disconnected");
         s_authed = false;
         s_session = false;
+        s_mic_tx = false;
         break;
     case WEBSOCKET_EVENT_DATA:
         if (data->op_code == 0x1 && data->data_ptr && data->data_len > 0) {
@@ -274,6 +289,12 @@ void ws_client_session_end(void)
     s_session = false;
 }
 
+bool ws_client_mic_tx_allowed(void)
+{
+    return s_session && s_authed && s_mic_tx && !audio_playback_active() &&
+           now_ms() >= s_mic_backoff_until_ms;
+}
+
 int ws_client_send_pcm(const uint8_t *data, int len)
 {
     if (!s_client || !s_authed || !s_session || !data || len <= 0 || !s_send_mu) {
@@ -282,26 +303,20 @@ int ws_client_send_pcm(const uint8_t *data, int len)
     if (!esp_websocket_client_is_connected(s_client)) {
         return -1;
     }
-    /* Half-duplex at the socket: never fight speaker downlink for TLS. */
-    if (audio_playback_active()) {
+    if (!ws_client_mic_tx_allowed()) {
         return -1;
     }
-    int64_t now = now_ms();
-    if (now < s_mic_backoff_until_ms) {
-        return -1; /* drop — previous send was slow; avoid 10s stall → WS death */
-    }
-    /* One in-flight send. Long-ish timeout so brief Wi-Fi jitter succeeds; on
-     * slow-but-ok TX we back off instead of hammering until transport_poll_write. */
+    /* One in-flight send. Prefer long timeout + rare sends (gated) over short
+     * timeouts that abort the whole websocket on brief stalls. */
     if (xSemaphoreTake(s_send_mu, 0) != pdTRUE) {
         return -1;
     }
     int64_t t0 = now_ms();
-    int n = esp_websocket_client_send_bin(s_client, (const char *)data, len, pdMS_TO_TICKS(3000));
+    int n = esp_websocket_client_send_bin(s_client, (const char *)data, len, pdMS_TO_TICKS(8000));
     int dt = (int)(now_ms() - t0);
     xSemaphoreGive(s_send_mu);
-    if (n < 0 || dt >= 800) {
-        /* Cool down so RX/playback can catch up; next frames are dropped cheaply. */
-        s_mic_backoff_until_ms = now_ms() + 1200;
+    if (n < 0 || dt >= 500) {
+        s_mic_backoff_until_ms = now_ms() + 1500;
     }
     return n;
 }

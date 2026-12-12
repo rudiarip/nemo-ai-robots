@@ -614,6 +614,10 @@ func (h *Hub) runMicPump(ctx context.Context, d *deviceConn, vs *voiceSession) {
 	}
 }
 
+func (d *deviceConn) setMicTx(enable bool) {
+	_ = d.writeJSON(map[string]any{"type": "mic_tx", "enable": enable})
+}
+
 // forwardMic relays robot PCM16 @16 kHz to Gemini (half-duplex while Nemo speaks).
 // Idle room tone is NEVER uploaded — it starved Gemini writes (i/o timeout storms)
 // and delayed turn-end. Only in-utterance frames go up; EOS ends the turn.
@@ -626,15 +630,28 @@ func (h *Hub) forwardMic(d *deviceConn, vs *voiceSession, pcm []byte) {
 		return
 	}
 	peak := vs.noteMic(pcm)
+	wasAwait := vs.awaitReplyUntil.Load() != 0
 	if vs.holdIdleMic(peak, d.id) {
 		vs.micMuted_.Add(1)
 		return
 	}
 
 	vs.noteSpeech(peak, d.id)
+	nowAwait := vs.awaitReplyUntil.Load() != 0
+	// Tell the ESP to stop mic uplink while we await — otherwise noise TX fights
+	// speaker downlink and transport_poll_write kills the websocket.
+	if !wasAwait && nowAwait {
+		d.setMicTx(false)
+		if vs.thinkAnnounced.CompareAndSwap(false, true) {
+			_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "thinking"})
+		}
+	}
+	if wasAwait && !nowAwait {
+		d.setMicTx(true)
+	}
 
 	// Awaiting reply after EOS, or idle between turns: drop.
-	if vs.awaitReplyUntil.Load() != 0 || !vs.vadTalking {
+	if nowAwait || !vs.vadTalking {
 		vs.micMuted_.Add(1)
 		return
 	}
@@ -686,6 +703,9 @@ func (h *Hub) startVoice(d *deviceConn) {
 			vs.speakAnnounced.Store(false)
 			vs.thinkAnnounced.Store(false)
 			_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "settle"})
+			// Re-open uplink after reply; ESP still blocks while play queue drains.
+			d.setMicTx(true)
+			_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "listening"})
 		},
 		OnAudio: func(pcm []byte) {
 			vs.outBytes.Add(int64(len(pcm)))
@@ -704,6 +724,7 @@ func (h *Hub) startVoice(d *deviceConn) {
 			}
 			// Once per reply, before PCM — OLED anticipates before amp audio.
 			if vs.speakAnnounced.CompareAndSwap(false, true) {
+				d.setMicTx(false)
 				_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "speaking"})
 			}
 			vs.speakUntil.Store(time.Now().Add(echoTail).UnixNano())

@@ -24,5 +24,7 @@ void ws_client_request_weather(void);
 
 void ws_client_session_start(void);
 void ws_client_session_end(void);
-/* Returns bytes sent, or -1 if not sent (no session / disconnected / send failed). */
+/* Server/half-duplex may disable uplink while Nemo speaks or awaits a reply. */
+bool ws_client_mic_tx_allowed(void);
+/* Returns bytes sent, or -1 if not sent (no session / gated / send failed). */
 int ws_client_send_pcm(const uint8_t *data, int len);

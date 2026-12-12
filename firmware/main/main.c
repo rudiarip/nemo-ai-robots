@@ -249,24 +249,36 @@ static void mic_stream_task(void *arg)
                     }
                 }
                 filled += n;
-                if (audio_playback_active()) {
-                    /* Half-duplex: while Nemo talks, drain mic but do not upload.
-                     * Speaker echo was barging-in and cutting every reply short. */
+                if (!ws_client_mic_tx_allowed()) {
+                    /* Half-duplex / server gate / backoff: never call send_bin
+                     * (failed/slow TX was killing the websocket). */
                     filled = 0;
                 } else if (filled >= samples) {
-                    int64_t t0 = now_ms();
-                    int sent = ws_client_send_pcm((const uint8_t *)buf, filled * (int)sizeof(int16_t));
-                    int dt = (int)(now_ms() - t0);
-                    if (dt > max_send_ms) {
-                        max_send_ms = dt;
+                    /* Local peak gate: room tone must not hit the wire while we await. */
+                    int frame_peak = 0;
+                    for (int i = 0; i < filled; i++) {
+                        int a = buf[i] < 0 ? -buf[i] : buf[i];
+                        if (a > frame_peak) {
+                            frame_peak = a;
+                        }
                     }
-                    if (sent >= 0) {
-                        send_ok++;
+                    if (frame_peak < 5500) {
+                        filled = 0;
                     } else {
-                        send_fail++;
-                        vTaskDelay(1);
+                        int64_t t0 = now_ms();
+                        int sent = ws_client_send_pcm((const uint8_t *)buf, filled * (int)sizeof(int16_t));
+                        int dt = (int)(now_ms() - t0);
+                        if (dt > max_send_ms) {
+                            max_send_ms = dt;
+                        }
+                        if (sent >= 0) {
+                            send_ok++;
+                        } else {
+                            send_fail++;
+                            vTaskDelay(1);
+                        }
+                        filled = 0;
                     }
-                    filled = 0;
                 }
             } else {
                 read_empty++;
