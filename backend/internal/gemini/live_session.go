@@ -265,11 +265,22 @@ func (c *LiveClient) StartSession(ctx context.Context, deviceID string, h Sessio
 // StartSessionWithHandle opens a Gemini Live connection, optionally resuming a
 // previous session using resumeHandle.
 func (c *LiveClient) StartSessionWithHandle(ctx context.Context, deviceID string, h SessionHandlers, memory []string, localeHint, resumeHandle string) (*LiveSession, error) {
+	return c.startSessionInternal(ctx, deviceID, h, memory, localeHint, resumeHandle, false)
+}
+
+// StartSessionSafe opens a Gemini Live connection using the conservative setup
+// (omitting thinkingConfig, NON_BLOCKING tools, and compression/resumption)
+// for maximum stability after a server-side 1011 internal error.
+func (c *LiveClient) StartSessionSafe(ctx context.Context, deviceID string, h SessionHandlers, memory []string, localeHint string) (*LiveSession, error) {
+	return c.startSessionInternal(ctx, deviceID, h, memory, localeHint, "", true)
+}
+
+func (c *LiveClient) startSessionInternal(ctx context.Context, deviceID string, h SessionHandlers, memory []string, localeHint, resumeHandle string, safe bool) (*LiveSession, error) {
 	if !c.Enabled() {
 		return nil, fmt.Errorf("GEMINI_API_KEY not configured")
 	}
 	model := c.liveModel()
-	s, err := c.openSession(ctx, deviceID, model, h, memory, localeHint, resumeHandle)
+	s, err := c.openSession(ctx, deviceID, model, h, memory, localeHint, resumeHandle, safe)
 	if err == nil || !isModelError(err) {
 		return s, err
 	}
@@ -284,7 +295,7 @@ func (c *LiveClient) StartSessionWithHandle(ctx context.Context, deviceID string
 	if alt == "" || alt == model {
 		return nil, err
 	}
-	s, err2 := c.openSession(ctx, deviceID, alt, h, memory, localeHint, resumeHandle)
+	s, err2 := c.openSession(ctx, deviceID, alt, h, memory, localeHint, resumeHandle, safe)
 	if err2 != nil {
 		return nil, err2
 	}
@@ -355,13 +366,22 @@ type sessionSetupOpts struct {
 // openSession asks for the most capable setup (low-latency thinkingBudget=0,
 // non-blocking tools, context compression, session resumption, transcripts, fast VAD)
 // and transparently degrades if the model rejects optional setup fields.
-func (c *LiveClient) openSession(ctx context.Context, deviceID, model string, h SessionHandlers, memory []string, localeHint, resumeHandle string) (*LiveSession, error) {
-	attempts := []sessionSetupOpts{
-		{thinkingZero: true, nonBlocking: true, compression: true, transcribe: true, fastVAD: true},
-		{thinkingZero: false, nonBlocking: true, compression: true, transcribe: true, fastVAD: true, what: "thinkingConfig"},
-		{thinkingZero: false, nonBlocking: false, compression: false, transcribe: true, fastVAD: true, what: "non-blocking tools & compression/resumption"},
-		{thinkingZero: false, nonBlocking: false, compression: false, transcribe: true, fastVAD: false, what: "fast end-of-speech detection"},
-		{thinkingZero: false, nonBlocking: false, compression: false, transcribe: false, fastVAD: false, what: "transcripts"},
+func (c *LiveClient) openSession(ctx context.Context, deviceID, model string, h SessionHandlers, memory []string, localeHint, resumeHandle string, safe bool) (*LiveSession, error) {
+	var attempts []sessionSetupOpts
+	if safe {
+		attempts = []sessionSetupOpts{
+			{thinkingZero: false, nonBlocking: false, compression: false, transcribe: true, fastVAD: true},
+			{thinkingZero: false, nonBlocking: false, compression: false, transcribe: true, fastVAD: false, what: "fast end-of-speech detection"},
+			{thinkingZero: false, nonBlocking: false, compression: false, transcribe: false, fastVAD: false, what: "transcripts"},
+		}
+	} else {
+		attempts = []sessionSetupOpts{
+			{thinkingZero: true, nonBlocking: true, compression: true, transcribe: true, fastVAD: true},
+			{thinkingZero: false, nonBlocking: true, compression: true, transcribe: true, fastVAD: true, what: "thinkingConfig"},
+			{thinkingZero: false, nonBlocking: false, compression: false, transcribe: true, fastVAD: true, what: "non-blocking tools & compression/resumption"},
+			{thinkingZero: false, nonBlocking: false, compression: false, transcribe: true, fastVAD: false, what: "fast end-of-speech detection"},
+			{thinkingZero: false, nonBlocking: false, compression: false, transcribe: false, fastVAD: false, what: "transcripts"},
+		}
 	}
 	var s *LiveSession
 	var err error

@@ -931,8 +931,9 @@ func (h *Hub) buildVoiceHandlers(ctx context.Context, d *deviceConn, vs *voiceSe
 				stillActive := d.vs == vs
 				d.mu.Unlock()
 				if stillActive {
-					log.Printf("device %s gemini live transient close (%v); auto-reconnecting...", d.id, err)
-					go h.reconnectVoice(ctx, d, vs)
+					useSafe := strings.Contains(err.Error(), "1011")
+					log.Printf("device %s gemini live transient close (%v); auto-reconnecting (safe=%v)...", d.id, err, useSafe)
+					go h.reconnectVoice(ctx, d, vs, useSafe)
 					return
 				}
 			}
@@ -973,7 +974,7 @@ func (h *Hub) finishVoiceClose(d *deviceConn, vs *voiceSession, err error) {
 	_ = d.writeJSON(map[string]string{"type": "session_end_ack"})
 }
 
-func (h *Hub) reconnectVoice(ctx context.Context, d *deviceConn, vs *voiceSession) {
+func (h *Hub) reconnectVoice(ctx context.Context, d *deviceConn, vs *voiceSession, useSafe bool) {
 	if !vs.resuming.CompareAndSwap(false, true) {
 		return
 	}
@@ -988,17 +989,23 @@ func (h *Hub) reconnectVoice(ctx context.Context, d *deviceConn, vs *voiceSessio
 	mem, locale := h.voiceLocaleAndMemory(d.id)
 	var newOwner atomic.Pointer[gemini.LiveSession]
 	handlers := h.buildVoiceHandlers(ctx, d, vs, &newOwner)
-	nextGS, err := h.gemini.StartSessionWithHandle(ctx, d.id, handlers, mem, locale, vs.getResumeHandle())
-	if err != nil {
-		// Retry once without stale resumption handle in case Google invalidated it.
-		if vs.getResumeHandle() != "" {
+	var (
+		nextGS *gemini.LiveSession
+		err    error
+	)
+	if useSafe {
+		vs.setResumeHandle("")
+		nextGS, err = h.gemini.StartSessionSafe(ctx, d.id, handlers, mem, locale)
+	} else {
+		nextGS, err = h.gemini.StartSessionWithHandle(ctx, d.id, handlers, mem, locale, vs.getResumeHandle())
+		if err != nil && vs.getResumeHandle() != "" {
 			vs.setResumeHandle("")
 			nextGS, err = h.gemini.StartSession(ctx, d.id, handlers, mem, locale)
 		}
-		if err != nil {
-			h.finishVoiceClose(d, vs, err)
-			return
-		}
+	}
+	if err != nil {
+		h.finishVoiceClose(d, vs, err)
+		return
 	}
 	newOwner.Store(nextGS)
 	vs.setGS(nextGS)
@@ -1009,7 +1016,7 @@ func (h *Hub) reconnectVoice(ctx context.Context, d *deviceConn, vs *voiceSessio
 	vs.resetVAD()
 	d.setMicTx(true)
 	_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "listening"})
-	log.Printf("voice %s: auto-reconnected Gemini Live session", d.id)
+	log.Printf("voice %s: auto-reconnected Gemini Live session (safe=%v)", d.id, useSafe)
 }
 
 // resumeVoice opens a fresh Gemini Live connection using the latest resumption

@@ -464,3 +464,46 @@ func TestSetupDegradesWhenThinkingConfigRejected(t *testing.T) {
 		t.Fatalf("attempts = %d, want 2", attempts)
 	}
 }
+
+func TestStartSessionSafeOmitsAdvancedSetupFields(t *testing.T) {
+	up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	setupCh := make(chan map[string]any, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var setup map[string]any
+		if conn.ReadJSON(&setup) != nil {
+			return
+		}
+		setupCh <- setup
+		_ = conn.WriteJSON(map[string]any{"setupComplete": map[string]any{}})
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	c := New("k", "m")
+	c.LiveURL = "ws" + strings.TrimPrefix(srv.URL, "http")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s, err := c.StartSessionSafe(ctx, "d", SessionHandlers{}, nil, "")
+	if err != nil {
+		t.Fatalf("StartSessionSafe: %v", err)
+	}
+	defer s.Close()
+
+	setup := (<-setupCh)["setup"].(map[string]any)
+	gen := setup["generationConfig"].(map[string]any)
+	if gen["thinkingConfig"] != nil {
+		t.Fatalf("safe setup must omit thinkingConfig, got %v", gen["thinkingConfig"])
+	}
+	if setup["contextWindowCompression"] != nil || setup["sessionResumption"] != nil {
+		t.Fatalf("safe setup must omit compression/resumption: %v", setup)
+	}
+}
