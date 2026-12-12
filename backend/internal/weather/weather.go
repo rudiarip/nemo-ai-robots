@@ -22,7 +22,8 @@ func Fetch(lat, lon float64) (Result, error) {
                 "https://api.open-meteo.com/v1/forecast?latitude=%f&longitude=%f&current=temperature_2m,weather_code,wind_speed_10m",
                 lat, lon,
         )
-        client := &http.Client{Timeout: 8 * time.Second}
+        // Armbian/WAN to Open-Meteo can be slow; 8s was timing out on cold start.
+        client := &http.Client{Timeout: 15 * time.Second}
         resp, err := client.Get(url)
         if err != nil {
                 return Result{}, err

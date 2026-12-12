@@ -38,35 +38,67 @@ func TestHoldIdleMic(t *testing.T) {
 	if v.holdIdleMic(2000, "dev") {
 		t.Fatal("not awaiting: must not hold")
 	}
+	v.vadLastEnd = time.Now().Add(-3 * time.Second)
 	v.awaitReplyUntil.Store(time.Now().Add(5 * time.Second).UnixNano())
 	if !v.holdIdleMic(3000, "dev") {
 		t.Fatal("idle during await must hold")
 	}
-	if v.holdIdleMic(8000, "dev") {
-		t.Fatal("speech peak must clear gate (do not clip utterance tail)")
+	// Hard barge clears quickly (2 frames).
+	_ = v.holdIdleMic(20000, "dev")
+	if v.holdIdleMic(20000, "dev") {
+		t.Fatal("hard barge must clear gate")
 	}
 	if v.awaitReplyUntil.Load() != 0 {
-		t.Fatal("await should clear on continued speech")
+		t.Fatal("await should clear on barge")
 	}
 }
 
 func TestHoldIdleMicKeepsGateOnTimeout(t *testing.T) {
 	v := &voiceSession{}
 	v.replyPending.Store(true)
-	v.awaitReplyUntil.Store(time.Now().Add(-time.Second).UnixNano()) // already expired
+	v.vadLastEnd = time.Now().Add(-3 * time.Second) // past eos lockout
+	v.awaitReplyUntil.Store(time.Now().Add(-time.Second).UnixNano())
 	if !v.holdIdleMic(3500, "dev") {
 		t.Fatal("expired await with replyPending must keep holding (no noise flood)")
 	}
 	if v.awaitReplyUntil.Load() == 0 {
 		t.Fatal("deadline should refresh while still awaiting reply")
 	}
-	// Weak peak must NOT reopen (room noise).
-	if !v.holdIdleMic(6000, "dev") {
-		t.Fatal("peak 6000 must stay gated")
+	// Soft ~8k must NOT reopen (was thrashing EOS↔resume).
+	for i := 0; i < 6; i++ {
+		if !v.holdIdleMic(8500, "dev") {
+			t.Fatal("peak 8500 must stay gated")
+		}
 	}
-	// Real barge-in wins.
-	if v.holdIdleMic(8000, "dev") {
-		t.Fatal("vadBargePeak must reopen")
+	// Sustained soft barge (>= vadBargePeak for vadBargeFrames) reopens.
+	var opened bool
+	for i := 0; i < vadBargeFrames+1; i++ {
+		if !v.holdIdleMic(11000, "dev") {
+			opened = true
+			break
+		}
+	}
+	if !opened {
+		t.Fatal("sustained soft barge must reopen")
+	}
+}
+
+func TestHoldIdleMicEosLockout(t *testing.T) {
+	v := &voiceSession{}
+	v.replyPending.Store(true)
+	v.vadLastEnd = time.Now() // just EOS'd
+	v.awaitReplyUntil.Store(time.Now().Add(5 * time.Second).UnixNano())
+	// During lockout, soft barge stays gated.
+	for i := 0; i < vadBargeFrames+2; i++ {
+		if !v.holdIdleMic(12000, "dev") {
+			t.Fatal("soft barge during eos lockout must stay gated")
+		}
+	}
+	// Hard barge allowed after 300 ms settle.
+	v.vadLastEnd = time.Now().Add(-400 * time.Millisecond)
+	_ = v.holdIdleMic(20000, "dev") // streak 1
+	if v.holdIdleMic(20000, "dev") {
+		t.Fatal("hard barge should reopen on 2nd frame")
 	}
 }
 

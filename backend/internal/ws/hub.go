@@ -35,17 +35,20 @@ const (
 	// Mic stays muted after playback so speaker bleed cannot barge-in / cut replies.
 	echoTail = 450 * time.Millisecond
 
-	// End-of-speech: adaptive hang + EOS. Debounce enough to avoid mid-phrase cuts.
+	// End-of-speech: wait for a real pause, then EOS once. Logs showed EOS↔resume
+	// thrash (peak ~8k tails) chopping phrases and delaying Gemini 8–14s.
 	vadPostPlay    = 400 * time.Millisecond
-	vadEndSilence  = 450 * time.Millisecond
-	vadMinSpeech   = 300 * time.Millisecond
-	vadEndDebounce = 700 * time.Millisecond
+	vadEndSilence  = 700 * time.Millisecond
+	vadMinSpeech   = 400 * time.Millisecond
+	vadEndDebounce = 2200 * time.Millisecond
 	vadAwaitReply  = 8 * time.Second
+	vadEosLockout  = 1400 * time.Millisecond // ignore soft barge right after EOS
 	vadStartPeak   = 7200.0
 	vadHangPeak    = 3000.0
-	vadHangMax     = 4800.0 // desk noise ~3–4k must NOT keep the utterance open
-	// Only a real barge-in reopens after EOS (5200 was clearing the gate on room noise).
-	vadBargePeak = 7800.0
+	vadHangMax     = 4800.0
+	vadBargePeak   = 10000.0 // soft reopen (sustained)
+	vadHardBarge   = 16000.0 // instant reopen (true cut-in)
+	vadBargeFrames = 4       // ~soft barge must hold this many frames
 )
 
 type voiceSession struct {
@@ -84,7 +87,8 @@ type voiceSession struct {
 	vadLastLoud time.Time
 	vadLastEnd  time.Time
 	noiseEMA    float64
-	lastMicErr  atomic.Int64 // rate-limit mic→gemini error logs
+	bargeStreak int            // consecutive above-barge frames while gated
+	lastMicErr  atomic.Int64   // rate-limit mic→gemini error logs
 }
 
 // noteArrival tracks the gap between consecutive (unmuted) mic packets.
@@ -160,29 +164,44 @@ func (v *voiceSession) isSpeech(peak int64) bool {
 
 func (v *voiceSession) clearAwaitReply() {
 	v.awaitReplyUntil.Store(0)
+	v.bargeStreak = 0
 }
 
 // holdIdleMic drops quiet frames after end-of-speech so noise cannot barge-in
-// while Gemini generates. Loud peaks reopen the mic (continued speech).
-//
-// IMPORTANT: do NOT reopen on timer alone. After audioStreamEnd, idle room noise
-// (peaks ~3–4k) looks like activity to Gemini and can add 10–20s before a reply.
+// while Gemini generates. Reopen only on sustained/hard barge — soft ~8k tails
+// were thrashing EOS↔resume and stalling replies.
 func (v *voiceSession) holdIdleMic(peak int64, deviceID string) bool {
 	until := v.awaitReplyUntil.Load()
 	if until == 0 {
+		v.bargeStreak = 0
 		return false
 	}
-	if float64(peak) >= vadBargePeak {
-		v.awaitReplyUntil.Store(0)
-		v.vadEnded = false
-		log.Printf("voice %s: resume mic (continued speech peak=%d)", deviceID, peak)
-		return false
+	now := time.Now()
+	p := float64(peak)
+	sinceEnd := now.Sub(v.vadLastEnd)
+	hard := p >= vadHardBarge && sinceEnd >= 300*time.Millisecond
+	soft := p >= vadBargePeak && sinceEnd >= vadEosLockout
+	if hard || soft {
+		v.bargeStreak++
+		need := 2
+		if soft && !hard {
+			need = vadBargeFrames
+		}
+		if v.bargeStreak >= need {
+			v.bargeStreak = 0
+			v.awaitReplyUntil.Store(0)
+			v.vadEnded = false
+			log.Printf("voice %s: resume mic (barge peak=%d hard=%v)", deviceID, peak, hard)
+			return false
+		}
+		return true
 	}
-	now := time.Now().UnixNano()
-	if now >= until {
+	v.bargeStreak = 0
+
+	nowNano := now.UnixNano()
+	if nowNano >= until {
 		if v.replyPending.Load() {
-			// Stay gated; refresh deadline so we only log once per window.
-			v.awaitReplyUntil.Store(now + int64(vadAwaitReply))
+			v.awaitReplyUntil.Store(nowNano + int64(vadAwaitReply))
 			log.Printf("voice %s: keep idle-gate (awaiting reply, skip noise flood)", deviceID)
 			return true
 		}
@@ -196,13 +215,11 @@ func (v *voiceSession) holdIdleMic(peak int64, deviceID string) bool {
 func (v *voiceSession) armIdleGate(now time.Time, deviceID string, utteranceMS int64) {
 	v.vadEnded = true
 	v.vadTalking = false
+	v.bargeStreak = 0
 	v.vadEndedAt.Store(now.UnixNano())
 	v.replyPending.Store(true)
 	v.vadLastEnd = now
 	v.awaitReplyUntil.Store(now.Add(vadAwaitReply).UnixNano())
-	// Stopping packets alone is NOT silence to Gemini Live — without this, replies
-	// often sat 5–15s until some other timeout. Mid-phrase protection is the longer
-	// vadEndSilence / debounce above.
 	if v.gs != nil {
 		if err := v.gs.SendAudioStreamEnd(); err != nil {
 			log.Printf("voice %s: audioStreamEnd FAILED after %d ms speech: %v",
