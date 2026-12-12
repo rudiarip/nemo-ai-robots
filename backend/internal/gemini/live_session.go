@@ -343,7 +343,7 @@ func (c *LiveClient) openSessionOpts(ctx context.Context, deviceID, model string
 				"startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
 				"endOfSpeechSensitivity":   "END_SENSITIVITY_HIGH",
 				"prefixPaddingMs":          40,
-				"silenceDurationMs":        300,
+				"silenceDurationMs":        450,
 			},
 			"activityHandling": "START_OF_ACTIVITY_INTERRUPTS",
 		}

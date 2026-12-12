@@ -33,15 +33,11 @@ const (
 	// Mic stays muted briefly after playback so the speaker is not heard as the user.
 	echoTail = 200 * time.Millisecond
 
-	// Hybrid VAD after mic gain: idle peak ~1.5–2.2k / rms ~450–550,
-	// real speech peak ~8–30k / rms ~1.5–3.5k. Start is absolute-only so
-	// 3200–4400 idle spikes do not open fragment turns.
-	vadEndSilence  = 400 * time.Millisecond
-	vadMinSpeech   = 750 * time.Millisecond // ignore 450–600 ms blips
-	vadPostPlay    = 450 * time.Millisecond // ignore new starts right after Nemo finishes
-	vadEndDebounce = 1800 * time.Millisecond
-	vadAwaitReply  = 7 * time.Second // hold mic after audioStreamEnd until reply/timeout
-	vadStartPeak = 5500.0 // room/echo spikes were ~5k and re-opened turns mid-await
+	// Local VAD is metrics-only now. Forcing audioStreamEnd + holding the mic for
+	// seconds made replies feel 7–10s late (premature end, then dead air). Gemini's
+	// own silenceDurationMs ends the turn; we only gate false starts after playback.
+	vadPostPlay  = 450 * time.Millisecond
+	vadStartPeak = 5500.0
 	vadHangPeak  = 2800.0
 )
 
@@ -61,9 +57,8 @@ type voiceSession struct {
 	outBytes   atomic.Int64 // model audio received from Gemini
 	sentFrames atomic.Int64 // audio frames written to the robot
 
-	// reply latency: prefer local end-of-speech → first model audio (more honest than lastLoud)
-	lastLoud     atomic.Int64 // unix nano of last in-speech mic frame
-	vadEndedAt   atomic.Int64 // unix nano when we sent audioStreamEnd
+	// reply latency: last speech-level mic frame → first model audio of the turn
+	lastLoud     atomic.Int64 // unix nano
 	replyPending atomic.Bool
 
 	// mic arrival jitter: largest gap between consecutive mic packets (ms, per log tick)
@@ -71,16 +66,9 @@ type voiceSession struct {
 	prevOK  atomic.Bool  // lastArr is valid (reset when Nemo speaks)
 	maxGap  atomic.Int64
 
-	// Hybrid VAD (only touched from the device mic path while unmuted).
-	vadTalking  bool
-	vadEnded    bool
-	vadSpeechAt time.Time // when the current utterance started
-	vadLastLoud time.Time // last frame that looked like speech
-	vadLastEnd  time.Time // last successful audioStreamEnd (debounce)
-	noiseEMA    float64   // idle peak floor
-
-	// After local audioStreamEnd, stop forwarding idle PCM until reply, barge-in, or timeout.
-	awaitReplyUntil atomic.Int64 // unix nano; 0 = not holding
+	// Speech tracking for reply-latency metrics (does not force Gemini turn end).
+	vadTalking bool
+	noiseEMA   float64 // idle peak floor
 }
 
 // noteArrival tracks the gap between consecutive (unmuted) mic packets.
@@ -142,29 +130,11 @@ func (v *voiceSession) isSpeech(peak int64) bool {
 	return p >= vadHangPeak || p > v.noiseEMA*1.7
 }
 
-// holdMicForReply is true while we are waiting for Nemo's reply after audioStreamEnd.
-// Idle/noise PCM must not keep flowing or the turn re-opens and latency explodes.
-// Only OnAudio (resetVAD) or await timeout clears the hold — not mid-await "speech"
-// spikes (those were often echo/noise and caused fragment loops).
-func (v *voiceSession) holdMicForReply(peak int64, deviceID string) bool {
-	_ = peak
-	until := v.awaitReplyUntil.Load()
-	if until == 0 {
-		return false
-	}
-	now := time.Now().UnixNano()
-	if now >= until {
-		v.awaitReplyUntil.Store(0)
-		log.Printf("voice %s: resume mic (await-reply timeout)", deviceID)
-		return false
-	}
-	return true
-}
-
-// noteSpeech drives hybrid VAD: after local silence, ask Gemini to finalize the turn now.
+// noteSpeech updates speech-level timing for reply latency. It does not call
+// audioStreamEnd — that was ending turns early and holding the mic for seconds.
 func (v *voiceSession) noteSpeech(peak int64, deviceID string) {
 	now := time.Now()
-	// Right after Nemo speaks, speaker bleed / room ring looks loud — don't start a turn.
+	// Right after Nemo speaks, speaker bleed looks loud — don't count as user speech yet.
 	if !v.vadTalking && now.UnixNano() < v.speakUntil.Load()+int64(vadPostPlay) {
 		if peak < int64(vadStartPeak) {
 			if v.noiseEMA < 1 {
@@ -177,42 +147,20 @@ func (v *voiceSession) noteSpeech(peak int64, deviceID string) {
 	}
 	if v.isSpeech(peak) {
 		v.lastLoud.Store(now.UnixNano())
-		v.vadLastLoud = now
+		v.replyPending.Store(true)
 		if !v.vadTalking {
 			v.vadTalking = true
-			v.vadEnded = false
-			v.vadSpeechAt = now
-			log.Printf("voice %s: local VAD speech start (peak=%d noise=%.0f)", deviceID, peak, v.noiseEMA)
+			log.Printf("voice %s: speech level (peak=%d noise=%.0f)", deviceID, peak, v.noiseEMA)
 		}
 		return
 	}
-	if !v.vadTalking || v.vadEnded || v.gs == nil {
-		return
+	if v.vadTalking {
+		v.vadTalking = false
 	}
-	if now.Sub(v.vadSpeechAt) < vadMinSpeech || now.Sub(v.vadLastLoud) < vadEndSilence {
-		return
-	}
-	if !v.vadLastEnd.IsZero() && now.Sub(v.vadLastEnd) < vadEndDebounce {
-		return
-	}
-	v.vadEnded = true
-	v.vadTalking = false
-	v.vadEndedAt.Store(now.UnixNano())
-	v.replyPending.Store(true)
-	if err := v.gs.SendAudioStreamEnd(); err != nil {
-		log.Printf("voice %s: audioStreamEnd: %v", deviceID, err)
-		return
-	}
-	v.vadLastEnd = now
-	v.awaitReplyUntil.Store(now.Add(vadAwaitReply).UnixNano())
-	log.Printf("voice %s: local VAD end-of-speech (utterance %d ms, noise=%.0f) -> audioStreamEnd; awaiting reply (hold mic)",
-		deviceID, now.Sub(v.vadSpeechAt).Milliseconds(), v.noiseEMA)
 }
 
 func (v *voiceSession) resetVAD() {
 	v.vadTalking = false
-	v.vadEnded = false
-	v.awaitReplyUntil.Store(0)
 }
 
 // logStats prints one diagnostic line per interval while the session is open.
@@ -500,7 +448,6 @@ func (h *Hub) flushPlayback(d *deviceConn, vs *voiceSession, reason string) {
 			n++
 		default:
 			vs.speakUntil.Store(0)
-			vs.awaitReplyUntil.Store(0)
 			vs.resetVAD()
 			_ = d.writeJSON(map[string]string{"type": "audio_flush"})
 			_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "listening"})
@@ -524,10 +471,6 @@ func (h *Hub) forwardMic(d *deviceConn, pcm []byte) {
 	}
 	vs.noteArrival()
 	peak := vs.noteMic(pcm)
-	// After local end-of-speech, do not forward idle frames — that re-opens the turn.
-	if vs.holdMicForReply(peak, d.id) {
-		return
-	}
 	if err := vs.gs.SendAudio(pcm); err != nil {
 		log.Printf("device %s mic->gemini: %v", d.id, err)
 		return
@@ -564,11 +507,8 @@ func (h *Hub) startVoice(d *deviceConn) {
 			vs.prevOK.Store(false) // mic gaps while Nemo speaks are not network issues
 			vs.resetVAD()
 			if vs.replyPending.CompareAndSwap(true, false) {
-				if t := vs.vadEndedAt.Swap(0); t > 0 {
-					log.Printf("voice %s: reply latency %d ms (local end-of-speech -> first Nemo audio)",
-						d.id, time.Since(time.Unix(0, t)).Milliseconds())
-				} else if t := vs.lastLoud.Load(); t > 0 {
-					log.Printf("voice %s: reply latency %d ms (last speech -> first Nemo audio; no local VAD end)",
+				if t := vs.lastLoud.Load(); t > 0 {
+					log.Printf("voice %s: reply latency %d ms (last speech -> first Nemo audio)",
 						d.id, time.Since(time.Unix(0, t)).Milliseconds())
 				}
 				_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "speaking"})
