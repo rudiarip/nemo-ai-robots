@@ -526,19 +526,6 @@ static void draw_voice_chrome(void)
     }
 }
 
-static void draw_happy_sparkles(int ph)
-{
-    static const int pts[][2] = {{6, 6}, {122, 8}, {12, 48}, {116, 50}, {64, 2}};
-    for (int i = 0; i < 5; i++) {
-        if (((ph + i) & 3) == 0) {
-            int x = pts[i][0], y = pts[i][1];
-            fb_pixel(x, y, true);
-            fb_pixel(x + 1, y, true);
-            fb_pixel(x, y + 1, true);
-        }
-    }
-}
-
 static void draw_emotion_face(const char *e, bool blink)
 {
     /* Layout tuned for SSD1306 128x64 (0.96") — full eyes, room for mouth */
@@ -675,7 +662,6 @@ static void draw_emotion_face(const char *e, bool blink)
         if (strcmp(e, "happy") == 0 && s_voice == OLED_VOICE_OFF) {
             draw_blush(10, 38 + bob);
             draw_blush(110, 38 + bob);
-            draw_happy_sparkles((int)(esp_timer_get_time() / 200000));
         } else if (strcmp(e, "surprised") == 0 || anticipate) {
             /* raised brows */
             fb_hline(left_x + 4, eye_y - 3, eye_w - 8);
