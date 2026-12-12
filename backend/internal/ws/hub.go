@@ -33,14 +33,14 @@ const (
 	// Mic stays muted after playback so speaker bleed cannot barge-in / cut replies.
 	echoTail = 400 * time.Millisecond
 
-	// After real silence, audioStreamEnd + drop IDLE mic only. Continuous idle PCM was
-	// keeping Gemini from ending the turn (20s+ lag). Continued speech (>= start peak)
-	// clears the gate immediately so we never clip the tail of an utterance.
+	// After a solid pause, stop forwarding IDLE mic so Gemini can end the turn.
+	// Do NOT call audioStreamEnd — mid-phrase pauses were firing EOS, then
+	// "continued speech" + gemini-interrupt loops caused 10–30s dead air.
 	vadPostPlay    = 500 * time.Millisecond
-	vadEndSilence  = 550 * time.Millisecond
-	vadMinSpeech   = 650 * time.Millisecond
-	vadEndDebounce = 1200 * time.Millisecond
-	vadAwaitReply  = 12 * time.Second
+	vadEndSilence  = 900 * time.Millisecond
+	vadMinSpeech   = 700 * time.Millisecond
+	vadEndDebounce = 1500 * time.Millisecond
+	vadAwaitReply  = 15 * time.Second
 	vadStartPeak   = 7200.0
 	vadHangPeak    = 3000.0
 )
@@ -145,8 +145,8 @@ func (v *voiceSession) clearAwaitReply() {
 	v.awaitReplyUntil.Store(0)
 }
 
-// holdIdleMic drops quiet frames after EOS so Gemini can finish the turn.
-// Any speech-level peak clears the gate (never clip a continued utterance).
+// holdIdleMic drops quiet frames after a local pause so Gemini sees silence.
+// Speech peaks reopen the mic immediately (no audioStreamEnd / interrupt loop).
 func (v *voiceSession) holdIdleMic(peak int64, deviceID string) bool {
 	until := v.awaitReplyUntil.Load()
 	if until == 0 {
@@ -154,8 +154,6 @@ func (v *voiceSession) holdIdleMic(peak int64, deviceID string) bool {
 	}
 	now := time.Now().UnixNano()
 	if now >= until {
-		// Still waiting for Nemo: keep dropping idle PCM. Opening the mic here
-		// used to flood Gemini mid-think and push first audio out another few seconds.
 		if v.replyPending.Load() {
 			v.awaitReplyUntil.Store(time.Now().Add(vadAwaitReply).UnixNano())
 			log.Printf("voice %s: extend idle-gate (still awaiting reply)", deviceID)
@@ -174,7 +172,18 @@ func (v *voiceSession) holdIdleMic(peak int64, deviceID string) bool {
 	return true
 }
 
-// noteSpeech: after conservative silence, audioStreamEnd + idle-mic gate.
+func (v *voiceSession) armIdleGate(now time.Time, deviceID string, utteranceMS int64) {
+	v.vadEnded = true
+	v.vadTalking = false
+	v.vadEndedAt.Store(now.UnixNano())
+	v.replyPending.Store(true)
+	v.vadLastEnd = now
+	v.awaitReplyUntil.Store(now.Add(vadAwaitReply).UnixNano())
+	log.Printf("voice %s: local silence (%d ms) -> gate idle mic (no audioStreamEnd)",
+		deviceID, utteranceMS)
+}
+
+// noteSpeech: after a long pause, gate idle mic only (Gemini owns turn-end).
 func (v *voiceSession) noteSpeech(peak int64, deviceID string) {
 	now := time.Now()
 	if !v.vadTalking && now.UnixNano() < v.speakUntil.Load()+int64(vadPostPlay) {
@@ -199,7 +208,7 @@ func (v *voiceSession) noteSpeech(peak int64, deviceID string) {
 		}
 		return
 	}
-	if !v.vadTalking || v.vadEnded || v.gs == nil {
+	if !v.vadTalking || v.vadEnded {
 		return
 	}
 	if now.Sub(v.vadSpeechAt) < vadMinSpeech || now.Sub(v.vadLastLoud) < vadEndSilence {
@@ -208,18 +217,7 @@ func (v *voiceSession) noteSpeech(peak int64, deviceID string) {
 	if !v.vadLastEnd.IsZero() && now.Sub(v.vadLastEnd) < vadEndDebounce {
 		return
 	}
-	v.vadEnded = true
-	v.vadTalking = false
-	v.vadEndedAt.Store(now.UnixNano())
-	v.replyPending.Store(true)
-	if err := v.gs.SendAudioStreamEnd(); err != nil {
-		log.Printf("voice %s: audioStreamEnd: %v", deviceID, err)
-		return
-	}
-	v.vadLastEnd = now
-	v.awaitReplyUntil.Store(now.Add(vadAwaitReply).UnixNano())
-	log.Printf("voice %s: end-of-speech (%d ms) -> audioStreamEnd; gate idle mic",
-		deviceID, now.Sub(v.vadSpeechAt).Milliseconds())
+	v.armIdleGate(now, deviceID, now.Sub(v.vadSpeechAt).Milliseconds())
 }
 
 func (v *voiceSession) resetVAD() {
@@ -512,8 +510,14 @@ func (h *Hub) flushPlayback(d *deviceConn, vs *voiceSession, reason string) {
 			n++
 		default:
 			vs.speakUntil.Store(0)
-			vs.clearAwaitReply()
 			vs.resetVAD()
+			// After interrupt, keep idle gated if we still expect a reply — otherwise
+			// quiet PCM floods Gemini and latency explodes again.
+			if vs.replyPending.Load() {
+				vs.awaitReplyUntil.Store(time.Now().Add(vadAwaitReply).UnixNano())
+			} else {
+				vs.clearAwaitReply()
+			}
 			_ = d.writeJSON(map[string]string{"type": "audio_flush"})
 			_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "listening"})
 			if n > 0 || reason != "" {
@@ -586,7 +590,7 @@ func (h *Hub) startVoice(d *deviceConn) {
 			vs.thinkAnnounced.Store(false)
 			if vs.replyPending.CompareAndSwap(true, false) {
 				if t := vs.vadEndedAt.Swap(0); t > 0 {
-					log.Printf("voice %s: reply latency %d ms (end-of-speech -> first Nemo audio)",
+					log.Printf("voice %s: reply latency %d ms (local silence -> first Nemo audio)",
 						d.id, time.Since(time.Unix(0, t)).Milliseconds())
 				} else if t := vs.lastLoud.Load(); t > 0 {
 					log.Printf("voice %s: reply latency %d ms (last speech -> first Nemo audio)",
