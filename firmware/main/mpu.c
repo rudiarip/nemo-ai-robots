@@ -239,8 +239,9 @@ void mpu_get_tilt(float *pitch_deg, float *roll_deg)
     if (!mpu_read_accel(&ax, &ay, &az)) {
         return;
     }
-    /* Low-pass the accelerometer VECTOR (not the angles, which wrap at +-180 deg): removes
-     * sensor/vibration noise so the pupils glide instead of jittering. ~0.3 s time constant. */
+    /* Low-pass the accelerometer VECTOR (not angles — those wrap at ±180°).
+     * Keep it light: pupils should track desk tilts in near-realtime (~70–90 ms),
+     * not lag half a second behind the IMU. */
     static float fx, fy, fz;
     static bool have_f;
     if (!have_f) {
@@ -249,7 +250,7 @@ void mpu_get_tilt(float *pitch_deg, float *roll_deg)
         fz = (float)az;
         have_f = true;
     } else {
-        const float alpha = 0.18f;
+        const float alpha = 0.55f; /* was 0.18 (~300 ms); ~80 ms at 20 Hz app loop */
         fx += alpha * ((float)ax - fx);
         fy += alpha * ((float)ay - fy);
         fz += alpha * ((float)az - fz);

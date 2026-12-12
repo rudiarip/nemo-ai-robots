@@ -15,6 +15,11 @@
 			flush_interval -1
 			header_up Host {host}
 			header_up X-Forwarded-Proto {scheme}
+			# Voice sessions stream for minutes; default proxy timeouts kill WSS.
+			transport http {
+				read_timeout 0
+				write_timeout 0
+			}
 		}
 	}
 

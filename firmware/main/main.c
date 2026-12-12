@@ -220,9 +220,9 @@ static void update_clock_from_sntp(void)
 static void mic_stream_task(void *arg)
 {
     (void)arg;
-    /* Upload in 2 x 20 ms = 40 ms packets: 25 sends/s (vs 50) keeps airtime and TCP
-     * overhead low on weak Wi-Fi while adding at most 40 ms of latency. */
-    const int samples = ((NEMO_MIC_RATE_HZ * NEMO_PCM_CHUNK_MS) / 1000) * 2;
+    /* Upload in 3 x 20 ms = 60 ms packets (~17 sends/s): fewer TLS records through
+     * Cloudflare/Caddy than 40 ms framing, at a small latency cost. */
+    const int samples = ((NEMO_MIC_RATE_HZ * NEMO_PCM_CHUNK_MS) / 1000) * 3;
     int16_t *buf = calloc((size_t)samples, sizeof(int16_t));
     if (!buf) {
         vTaskDelete(NULL);
@@ -396,15 +396,15 @@ static void app_loop(void *arg)
             oled_set_voice_state(OLED_VOICE_OFF);
         }
 
-        /* pupil look-around from tilt when idle-ish */
+        /* pupil look-around from tilt when idle-ish — snappy vs desk motion */
         if ((rx == RX_IDLE || rx == RX_SAD) && mpu_ok()) {
             float pitch = 0, roll = 0;
             mpu_get_tilt(&pitch, &roll);
-            /* 2.5 deg dead zone so a robot resting on the desk keeps its pupils still */
-            const float dz = 2.5f;
+            /* Small dead zone so resting desk noise doesn't jitter, but tiny tilts still move. */
+            const float dz = 1.2f;
             float roll_d = fabsf(roll) < dz ? 0.0f : (roll > 0 ? roll - dz : roll + dz);
             float pitch_d = fabsf(pitch) < dz ? 0.0f : (pitch > 0 ? pitch - dz : pitch + dz);
-            oled_set_pupil(roll_d / 5.0f, pitch_d / 5.0f);
+            oled_set_pupil(roll_d / 3.5f, pitch_d / 3.5f);
         }
 
         /* shake → dizzy → angry (highest priority) */

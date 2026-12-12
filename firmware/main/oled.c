@@ -1215,7 +1215,7 @@ void oled_set_pupil(float x, float y)
     s_pupil_ty = y;
 }
 
-/* Ease the visible pupil toward its target (call once per frame). */
+/* Ease the visible pupil toward its target (call once per oled_tick). */
 static void pupil_ease(void)
 {
     float ex = s_pupil_tx - s_pupil_x;
@@ -1224,8 +1224,14 @@ static void pupil_ease(void)
         return;
     }
     long old_x = lroundf(s_pupil_x * 0.7f), old_y = lroundf(s_pupil_y * 0.7f);
-    s_pupil_x += ex * 0.3f;
-    s_pupil_y += ey * 0.3f;
+    /* Snap-follow tilt: ~1–2 ticks to land (was 0.3 → felt laggy vs IMU). */
+    float step = 0.78f;
+    float dist = fabsf(ex) + fabsf(ey);
+    if (dist > 6.0f) {
+        step = 0.92f; /* big gaze jumps catch up in one frame */
+    }
+    s_pupil_x += ex * step;
+    s_pupil_y += ey * step;
     if (lroundf(s_pupil_x * 0.7f) != old_x || lroundf(s_pupil_y * 0.7f) != old_y) {
         s_dirty = true; /* redraw only when the drawn pixel position actually changes */
     }
@@ -1365,11 +1371,11 @@ void oled_tick(void)
         }
     }
 
-    /* ~12 fps max for face I2C traffic (was effectively 20 fps full-frame). */
+    /* ~15 fps face cap — enough for snappy pupils without flooding shared I2C. */
     static int64_t next_face_us;
     if (s_dirty && now >= next_face_us) {
         oled_render();
-        next_face_us = now + 80000;
+        next_face_us = now + 66000;
     }
 }
 

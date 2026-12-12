@@ -194,12 +194,20 @@ void ws_client_start(void)
     esp_websocket_client_config_t cfg = {
         .uri = NEMO_SERVER_URL,
         .reconnect_timeout_ms = 5000,
-        .network_timeout_ms = 10000,
-        /* Larger RX/TX buffer absorbs brief TLS backpressure during mic uplink. */
+        /* Short network/send timeouts turn brief Wi-Fi/TLS stalls into fatal
+         * transport_poll_write(0) and force reconnect (seen via Cloudflare). */
+        .network_timeout_ms = 20000,
         .buffer_size = 16384,
         .task_stack = 8192,
         .crt_bundle_attach = esp_crt_bundle_attach, /* needed for wss:// */
         .disable_auto_reconnect = false,
+        .ping_interval_sec = 20,
+        .pingpong_timeout_sec = 60,
+        .disable_pingpong_discon = true,
+        .keep_alive_enable = true,
+        .keep_alive_idle = 30,
+        .keep_alive_interval = 10,
+        .keep_alive_count = 3,
     };
     s_client = esp_websocket_client_init(&cfg);
     if (!s_client) {
@@ -214,6 +222,12 @@ void ws_client_start(void)
 void ws_client_loop(void)
 {
     if (!s_client || !esp_websocket_client_is_connected(s_client) || !s_authed) {
+        return;
+    }
+    /* During a voice session the mic uplink already keeps the socket busy —
+     * skip heartbeat so it cannot contend with PCM sends on the WS lock. */
+    if (s_session) {
+        s_last_hb_ms = now_ms();
         return;
     }
     int64_t t = now_ms();
@@ -266,13 +280,12 @@ int ws_client_send_pcm(const uint8_t *data, int len)
     if (!esp_websocket_client_is_connected(s_client)) {
         return -1;
     }
-    /* Mic task + heartbeat/app task race on the websocket client. Take the
-     * mutex briefly; if congested, drop this 40 ms frame instead of blocking
-     * ~2 s (that used to trip transport_poll_write and force a reconnect). */
-    if (xSemaphoreTake(s_send_mu, pdMS_TO_TICKS(20)) != pdTRUE) {
+    /* One in-flight send only. If TX is busy, drop this frame — never start a
+     * second write, and never use a tiny timeout (that aborts the whole socket). */
+    if (xSemaphoreTake(s_send_mu, 0) != pdTRUE) {
         return -1;
     }
-    int n = esp_websocket_client_send_bin(s_client, (const char *)data, len, pdMS_TO_TICKS(120));
+    int n = esp_websocket_client_send_bin(s_client, (const char *)data, len, pdMS_TO_TICKS(10000));
     xSemaphoreGive(s_send_mu);
     return n;
 }
