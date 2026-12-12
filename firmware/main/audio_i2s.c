@@ -27,12 +27,12 @@ typedef struct {
     size_t len;
 } play_msg_t;
 
-/* Jitter buffer: Wi-Fi + tunnel deliver audio in bursts. Start playing only once a few
- * frames are queued, and drop back to "buffering" after an underrun instead of stuttering. */
-#define PLAY_QUEUE_SLOTS 24      /* 24 x 40 ms = ~1 s of audio */
-#define PLAY_PREBUFFER_FRAMES 2  /* ~80 ms before playback starts (snappier first word) */
-#define PLAY_PREBUFFER_MAX_MS 200
-#define PLAY_TAIL_MS 200         /* mic stays muted this long after the last write */
+/* Jitter buffer: Wi-Fi + Cloudflare deliver audio in bursts. Prefill enough that a
+ * brief TLS stall (mic uplink / tunnel) does not underrun into audible chop. */
+#define PLAY_QUEUE_SLOTS 36      /* 36 x 40 ms ≈ 1.4 s */
+#define PLAY_PREBUFFER_FRAMES 6  /* ~240 ms before first sample */
+#define PLAY_PREBUFFER_MAX_MS 350
+#define PLAY_TAIL_MS 450         /* keep mic TX off after speech (half-duplex) */
 
 static volatile uint32_t s_last_play_tick;
 static volatile bool s_playing;
@@ -63,8 +63,9 @@ static void play_task(void *arg)
                 continue;
             }
         }
-        if (xQueueReceive(s_play_q, &msg, pdMS_TO_TICKS(150)) != pdTRUE) {
+        if (xQueueReceive(s_play_q, &msg, pdMS_TO_TICKS(280)) != pdTRUE) {
             playing = false; /* underrun / end of reply: refill before resuming */
+            s_playing = false;
             first = 0;
             continue;
         }
@@ -177,7 +178,7 @@ void audio_init(void)
         i2s_channel_enable(s_tx);
     }
 
-    xTaskCreate(play_task, "spk", 4096, NULL, 5, NULL);
+    xTaskCreate(play_task, "spk", 4096, NULL, 6, NULL); /* above mic/ws so underruns are rare */
     s_ok = true;
     ESP_LOGI(TAG, "I2S ready mic=%dHz amp=%dHz (hardware may be absent)", NEMO_MIC_RATE_HZ,
              NEMO_SPK_RATE_HZ);
@@ -212,9 +213,16 @@ void audio_play_pcm(const uint8_t *data, size_t len)
         return;
     }
     memcpy(msg.data, data, len);
-    /* Wait briefly rather than drop audio (a dropped frame is an audible gap). */
-    if (xQueueSend(s_play_q, &msg, pdMS_TO_TICKS(40)) != pdTRUE) {
-        free(msg.data);
+    /* Prefer waiting over dropping — a dropped frame is an audible hole. */
+    if (xQueueSend(s_play_q, &msg, pdMS_TO_TICKS(120)) != pdTRUE) {
+        /* Queue still full: drop oldest, then enqueue (keeps latency bounded). */
+        play_msg_t old;
+        if (xQueueReceive(s_play_q, &old, 0) == pdTRUE) {
+            free(old.data);
+        }
+        if (xQueueSend(s_play_q, &msg, 0) != pdTRUE) {
+            free(msg.data);
+        }
     }
 }
 
@@ -249,14 +257,14 @@ int audio_read_mic(int16_t *buf, int max_samples)
     }
     int samples = (int)(bytes_read / sizeof(int32_t));
 
-    /* INMP441: 24-bit in 32-bit slot. >>15 is near unity; desk speech needs a boost
-     * for Gemini VAD, but 3.5x clipped hard (peak 32767) — use 2.5x. */
+    /* INMP441: 24-bit in 32-bit slot. >>15 ≈ unity; 2.0x helps Gemini VAD without
+     * hard-clipping desk speech to ±32767 (was 2.5x). */
     for (int i = 0; i < samples; i++) {
         float x = (float)(raw[i] >> 15);
         float y = x - s_dc_prev_x + 0.995f * s_dc_prev_y;
         s_dc_prev_x = x;
         s_dc_prev_y = y;
-        y *= 2.5f;
+        y *= 2.0f;
         if (y > 32767.0f) {
             y = 32767.0f;
         } else if (y < -32768.0f) {

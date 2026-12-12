@@ -21,6 +21,7 @@ static SemaphoreHandle_t s_send_mu; /* esp_websocket send APIs are not thread-sa
 static bool s_authed;
 static bool s_session;
 static int64_t s_last_hb_ms;
+static int64_t s_mic_backoff_until_ms; /* after a slow TX, pause mic uplink so RX/audio can breathe */
 static ws_emotion_cb_t s_on_emotion;
 static ws_mode_cb_t s_on_mode;
 static ws_weather_cb_t s_on_weather;
@@ -280,12 +281,26 @@ int ws_client_send_pcm(const uint8_t *data, int len)
     if (!esp_websocket_client_is_connected(s_client)) {
         return -1;
     }
-    /* One in-flight send only. If TX is busy, drop this frame — never start a
-     * second write, and never use a tiny timeout (that aborts the whole socket). */
+    /* Half-duplex at the socket: never fight speaker downlink for TLS. */
+    if (audio_playback_active()) {
+        return -1;
+    }
+    int64_t now = now_ms();
+    if (now < s_mic_backoff_until_ms) {
+        return -1; /* drop — previous send was slow; avoid 10s stall → WS death */
+    }
+    /* One in-flight send. Long-ish timeout so brief Wi-Fi jitter succeeds; on
+     * slow-but-ok TX we back off instead of hammering until transport_poll_write. */
     if (xSemaphoreTake(s_send_mu, 0) != pdTRUE) {
         return -1;
     }
-    int n = esp_websocket_client_send_bin(s_client, (const char *)data, len, pdMS_TO_TICKS(10000));
+    int64_t t0 = now_ms();
+    int n = esp_websocket_client_send_bin(s_client, (const char *)data, len, pdMS_TO_TICKS(3000));
+    int dt = (int)(now_ms() - t0);
     xSemaphoreGive(s_send_mu);
+    if (n < 0 || dt >= 800) {
+        /* Cool down so RX/playback can catch up; next frames are dropped cheaply. */
+        s_mic_backoff_until_ms = now_ms() + 1200;
+    }
     return n;
 }

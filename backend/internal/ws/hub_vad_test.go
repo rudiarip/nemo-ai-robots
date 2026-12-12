@@ -60,8 +60,12 @@ func TestHoldIdleMicKeepsGateOnTimeout(t *testing.T) {
 	if v.awaitReplyUntil.Load() == 0 {
 		t.Fatal("deadline should refresh while still awaiting reply")
 	}
-	// Barge-in still wins.
-	if v.holdIdleMic(6000, "dev") {
+	// Weak peak must NOT reopen (room noise).
+	if !v.holdIdleMic(6000, "dev") {
+		t.Fatal("peak 6000 must stay gated")
+	}
+	// Real barge-in wins.
+	if v.holdIdleMic(8000, "dev") {
 		t.Fatal("vadBargePeak must reopen")
 	}
 }

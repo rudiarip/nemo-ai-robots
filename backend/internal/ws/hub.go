@@ -28,26 +28,24 @@ var upgrader = websocket.Upgrader{
 
 const (
 	maxVoiceSession = 10 * time.Minute
-	// Firmware play queue holds 24 frames (~1 s) behind a ~80 ms jitter buffer; send
-	// 40 ms frames and stay ~350 ms ahead of real time so Wi-Fi/tunnel hiccups are absorbed
-	// without padding the start of every reply.
+	// Firmware holds ~1.4 s play queue with ~240 ms prebuffer. Stay ~500 ms ahead so
+	// Cloudflare/TLS hiccups do not underrun into choppy speaker audio.
 	playFrameBytes = 1920 // 40 ms @ 24 kHz PCM16 mono
-	playLead       = 200 * time.Millisecond
+	playLead       = 500 * time.Millisecond
 	// Mic stays muted after playback so speaker bleed cannot barge-in / cut replies.
-	echoTail = 350 * time.Millisecond
+	echoTail = 450 * time.Millisecond
 
-	// After a solid pause: audioStreamEnd + gate. Keep pause long enough to avoid
-	// mid-phrase EOS, but short — room noise used to keep hang open for 10–14s.
-	vadPostPlay    = 350 * time.Millisecond
-	vadEndSilence  = 400 * time.Millisecond
-	vadMinSpeech   = 280 * time.Millisecond
-	vadEndDebounce = 650 * time.Millisecond
+	// End-of-speech: adaptive hang + EOS. Debounce enough to avoid mid-phrase cuts.
+	vadPostPlay    = 400 * time.Millisecond
+	vadEndSilence  = 450 * time.Millisecond
+	vadMinSpeech   = 300 * time.Millisecond
+	vadEndDebounce = 700 * time.Millisecond
 	vadAwaitReply  = 8 * time.Second
 	vadStartPeak   = 7200.0
 	vadHangPeak    = 3000.0
-	vadHangMax     = 4800.0 // cap: desk noise ~3–4k must NOT keep the utterance open
-	// Reopen after EOS a bit easier than a fresh utterance.
-	vadBargePeak = 5200.0
+	vadHangMax     = 4800.0 // desk noise ~3–4k must NOT keep the utterance open
+	// Only a real barge-in reopens after EOS (5200 was clearing the gate on room noise).
+	vadBargePeak = 7800.0
 )
 
 type voiceSession struct {
@@ -310,7 +308,9 @@ func (d *deviceConn) writeJSON(v any) error {
 func (d *deviceConn) writeBinary(b []byte) error {
 	d.wmu.Lock()
 	defer d.wmu.Unlock()
-	_ = d.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	// Robot may be mid mic-TX through Cloudflare; give the write room but fail
+	// before the pacer stalls the whole session for many seconds.
+	_ = d.conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
 	return d.conn.WriteMessage(websocket.BinaryMessage, b)
 }
 
@@ -773,7 +773,8 @@ func (d *deviceConn) endVoice() {
 	}
 }
 
-// runPacer sends model audio to the robot in 40 ms frames at ~real-time pace.
+// runPacer sends model audio to the robot in 40 ms frames, staying ~playLead ahead
+// so the device jitter buffer rarely underruns (choppy speaker).
 func (h *Hub) runPacer(ctx context.Context, d *deviceConn, vs *voiceSession) {
 	var playEnd time.Time
 	for {
@@ -781,35 +782,48 @@ func (h *Hub) runPacer(ctx context.Context, d *deviceConn, vs *voiceSession) {
 		case <-ctx.Done():
 			return
 		case chunk := <-vs.ch:
-			for len(chunk) > 0 {
-				n := playFrameBytes
-				if n > len(chunk) {
-					n = len(chunk)
-				}
-				n &^= 1 // keep whole 16-bit samples
-				if n == 0 {
-					break
-				}
-				part := chunk[:n]
-				chunk = chunk[n:]
+			// Drain any immediately available chunks into one write burst so the
+			// robot prebuffer fills fast at the start of a reply.
+			for {
+				for len(chunk) > 0 {
+					n := playFrameBytes
+					if n > len(chunk) {
+						n = len(chunk)
+					}
+					n &^= 1
+					if n == 0 {
+						break
+					}
+					part := chunk[:n]
+					chunk = chunk[n:]
 
-				now := time.Now()
-				if playEnd.Before(now) {
-					playEnd = now
-				}
-				if ahead := playEnd.Sub(now); ahead > playLead {
-					select {
-					case <-time.After(ahead - playLead):
-					case <-ctx.Done():
+					now := time.Now()
+					if playEnd.Before(now) {
+						playEnd = now
+					}
+					if ahead := playEnd.Sub(now); ahead > playLead {
+						select {
+						case <-time.After(ahead - playLead):
+						case <-ctx.Done():
+							return
+						}
+					}
+					playEnd = playEnd.Add(time.Duration(n/2) * time.Second / gemini.SpeakerSampleRate)
+					vs.speakUntil.Store(playEnd.Add(echoTail).UnixNano())
+					if err := d.writeBinary(part); err != nil {
 						return
 					}
+					vs.sentFrames.Add(1)
 				}
-				playEnd = playEnd.Add(time.Duration(n/2) * time.Second / gemini.SpeakerSampleRate)
-				vs.speakUntil.Store(playEnd.Add(echoTail).UnixNano())
-				if err := d.writeBinary(part); err != nil {
-					return
+				select {
+				case chunk = <-vs.ch:
+					continue
+				default:
+					chunk = nil
 				}
-				vs.sentFrames.Add(1)
+				if chunk == nil {
+					break
+				}
 			}
 		}
 	}
