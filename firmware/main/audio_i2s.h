@@ -18,6 +18,9 @@ int audio_read_mic(int16_t *buf, int max_samples);
 /* True while the speaker has queued/playing audio (plus a short tail). */
 bool audio_playback_active(void);
 
+/* Drop all queued PCM immediately (barge-in / session end). */
+void audio_flush(void);
+
 /* Diagnostics: last i2s_channel_read result (0 = ESP_OK) and whether the mic channel is up. */
 int audio_last_mic_error(void);
 bool audio_mic_ready(void);

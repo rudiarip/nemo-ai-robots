@@ -64,7 +64,30 @@ static void on_weather_data(float temp_c, int code, float wind_kmh)
 
 static void on_pcm(const uint8_t *data, int len)
 {
+    if (ws_client_session_active()) {
+        oled_set_voice_state(OLED_VOICE_SPEAK);
+    }
     audio_play_pcm(data, (size_t)len);
+    mark_activity();
+}
+
+static void end_voice_session(void)
+{
+    ws_client_session_end();
+    audio_set_capture_enabled(false);
+    audio_flush();
+    oled_set_talking(false);
+    oled_set_voice_state(OLED_VOICE_OFF);
+    oled_set_display_mode("face");
+}
+
+static void start_voice_session(void)
+{
+    oled_set_display_mode("face");
+    oled_set_emotion("surprised");
+    oled_set_voice_state(OLED_VOICE_LISTEN);
+    ws_client_session_start();
+    audio_set_capture_enabled(true);
 }
 
 static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
@@ -207,11 +230,9 @@ static void mic_stream_task(void *arg)
                     }
                 }
                 filled += n;
-                if (audio_playback_active()) {
-                    /* Half-duplex: Nemo is speaking. Keep draining the mic, but don't
-                     * upload (saves Wi-Fi bandwidth for the downlink, avoids echo). */
-                    filled = 0;
-                } else if (filled >= samples) {
+                if (filled >= samples) {
+                    /* Always upload during a session so the server can barge-in.
+                     * Echo is filtered server-side (high peak while Nemo speaks). */
                     int64_t t0 = now_ms();
                     int sent = ws_client_send_pcm((const uint8_t *)buf, filled * (int)sizeof(int16_t));
                     int dt = (int)(now_ms() - t0);
@@ -288,7 +309,12 @@ static void app_loop(void *arg)
         }
         if (tap_pending && (now_ms() - tap_ms) >= 400) {
             tap_pending = false;
-            if (rx == RX_IDLE || rx == RX_SAD) {
+            if (ws_client_session_active()) {
+                /* Short tap while listening = easy stop (clearer than long-press only). */
+                end_voice_session();
+                mark_activity();
+                ESP_LOGI(TAG, "touch short -> session_end");
+            } else if (rx == RX_IDLE || rx == RX_SAD) {
                 const char *mode = oled_get_display_mode();
                 if (strcmp(mode, "face") == 0) {
                     oled_set_display_mode("weather");
@@ -306,20 +332,28 @@ static void app_loop(void *arg)
         if (touch_long_pressed()) {
             tap_pending = false;
             if (ws_client_session_active()) {
-                ws_client_session_end();
-                audio_set_capture_enabled(false);
-                oled_set_talking(false);
-                oled_set_display_mode("face");
+                end_voice_session();
                 ESP_LOGI(TAG, "touch long -> session_end");
             } else {
-                oled_set_display_mode("face");
-                ws_client_session_start();
-                audio_set_capture_enabled(true);
-                oled_set_emotion("surprised");
-                oled_set_talking(true);
+                start_voice_session();
                 ESP_LOGI(TAG, "touch long -> session_start");
             }
             mark_activity();
+        }
+
+        /* Infer listen vs speak from playback (also recovers after barge-in flush). */
+        if (ws_client_session_active()) {
+            if (audio_playback_active()) {
+                if (oled_get_voice_state() != OLED_VOICE_SPEAK) {
+                    oled_set_voice_state(OLED_VOICE_SPEAK);
+                }
+            } else if (oled_get_voice_state() == OLED_VOICE_SPEAK) {
+                oled_set_voice_state(OLED_VOICE_LISTEN);
+            } else if (oled_get_voice_state() == OLED_VOICE_OFF) {
+                oled_set_voice_state(OLED_VOICE_LISTEN);
+            }
+        } else if (oled_get_voice_state() != OLED_VOICE_OFF) {
+            oled_set_voice_state(OLED_VOICE_OFF);
         }
 
         /* pupil look-around from tilt when idle-ish */
@@ -355,15 +389,24 @@ static void app_loop(void *arg)
             ESP_LOGI(TAG, "angry -> restore %s", oled_get_emotion());
         }
 
-        /* gentle sway → suspicious */
-        if (rx == RX_IDLE && mpu_gentle_sway_detected()) {
+        /* gentle sway → notice the user (wake from sleepy, else curious) */
+        if (rx == RX_IDLE && mpu_gentle_sway_detected() && !ws_client_session_active()) {
             snprintf(emotion_before, sizeof(emotion_before), "%s", oled_get_emotion());
-            rx = RX_SUSPICIOUS;
-            rx_until = now_ms() + 2500;
-            oled_set_emotion("suspicious");
-            ws_client_send_state("suspicious", oled_get_display_mode());
+            if (strcmp(oled_get_emotion(), "sleepy") == 0) {
+                snprintf(emotion_before, sizeof(emotion_before), "happy");
+                rx = RX_LOVE; /* timed restore stays happy after wake */
+                rx_until = now_ms() + 2800;
+                oled_set_emotion("happy");
+                ws_client_send_state("happy", oled_get_display_mode());
+                ESP_LOGI(TAG, "sway -> wake happy");
+            } else {
+                rx = RX_SUSPICIOUS;
+                rx_until = now_ms() + 2500;
+                oled_set_emotion("suspicious");
+                ws_client_send_state("suspicious", oled_get_display_mode());
+                ESP_LOGI(TAG, "sway -> suspicious");
+            }
             mark_activity();
-            ESP_LOGI(TAG, "sway -> suspicious");
         } else if (rx == RX_SUSPICIOUS && now_ms() >= rx_until) {
             rx = RX_IDLE;
             oled_set_emotion(emotion_before[0] ? emotion_before : "happy");

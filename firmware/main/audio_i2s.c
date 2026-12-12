@@ -93,6 +93,19 @@ bool audio_playback_active(void)
            s_last_play_tick != 0;
 }
 
+void audio_flush(void)
+{
+    if (!s_play_q) {
+        return;
+    }
+    play_msg_t msg;
+    while (xQueueReceive(s_play_q, &msg, 0) == pdTRUE) {
+        free(msg.data);
+    }
+    s_playing = false;
+    s_last_play_tick = 0;
+}
+
 void audio_init(void)
 {
     s_play_q = xQueueCreate(PLAY_QUEUE_SLOTS, sizeof(play_msg_t));

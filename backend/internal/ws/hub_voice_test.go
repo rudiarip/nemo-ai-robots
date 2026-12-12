@@ -147,14 +147,14 @@ func TestHubVoiceSession(t *testing.T) {
 		t.Fatalf("expected >=5 paced frames, got %d", frames)
 	}
 
-	// While Nemo speaks (echo tail), mic audio must be dropped.
+	// While Nemo speaks, quiet/echo-level mic frames must not reach Gemini.
 	for len(micFrames) > 0 {
 		<-micFrames
 	}
-	_ = dev.WriteMessage(websocket.BinaryMessage, make([]byte, 640))
+	_ = dev.WriteMessage(websocket.BinaryMessage, make([]byte, 640)) // silent PCM
 	select {
 	case <-micFrames:
-		t.Fatal("mic audio should be muted right after playback")
+		t.Fatal("silent mic during playback should be treated as echo, not forwarded")
 	case <-time.After(200 * time.Millisecond):
 	}
 

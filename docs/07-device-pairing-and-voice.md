@@ -13,27 +13,27 @@
 
 ## Voice session (arsitektur)
 
-1. Tap lama di device → kirim `session_start`
-2. Backend membuka sesi **Gemini Live** (`live_session.go`), membalas `session_start_ack`
-3. Device stream binary PCM 16 kHz (20 ms/frame) → diteruskan ke Gemini
-4. Audio balasan 24 kHz dikirim balik sebagai binary frame 40 ms, dipacing ~real-time
-   (antrean firmware hanya 8 slot) → I2S amp
-5. Tool call Gemini dijalankan backend:
-   - `set_emotion` → JSON `set_emotion` ke OLED
-   - `set_display_mode` → JSON `set_display_mode`
-   - `get_weather` → hasil dikembalikan ke Gemini, lalu diucapkan
-6. Tap lama lagi → `session_end`. Sesi otomatis berhenti setelah 10 menit.
+1. **Tap lama** di device → `session_start` (OLED: telinga listening)
+2. Backend membuka sesi **Gemini Live**, balas `session_start_ack` + `voice_state=listening`
+3. Device stream PCM 16 kHz → Gemini; balasan 24 kHz di-pace ke speaker
+4. OLED: `listening` (busur telinga) / `speaking` (gelombang + mulut)
+5. Tool call:
+   - `set_emotion` / `set_display_mode` / `get_weather`
+   - `remember_fact` → simpan max 8 fakta per device (dipakai di sesi berikutnya)
+6. **Stop**: tap singkat *atau* tap lama saat sesi aktif → `session_end`
+   (atau otomatis setelah 10 menit)
 
 Catatan perilaku:
-- **Half-duplex**: mic dimute server saat Nemo bicara (+0,45 s) supaya suara speaker
-  tidak terdengar sebagai suara pengguna. Tunggu Nemo selesai, baru bicara.
-- Jika Gemini gagal (API key kosong / nama model salah), robot menerima `error` +
-  `session_end_ack`; alasan lengkap ada di log backend (`start voice: ...`).
+- **Barge-in**: saat Nemo bicara, bicara lebih keras memutus audio (`audio_flush`);
+  echo pelan diabaikan. Gemini juga bisa `INTERRUPT` sendiri.
+- OLED idle: pupil melirik sendiri, happy punya sparkle/blush; goyang lembut
+  dari tidur → bangun happy.
+- Jika Gemini gagal, robot dapat `error` + `session_end_ack` (lihat log backend).
 
 Cara tes:
 1. Isi `GEMINI_API_KEY` (dan cek `GEMINI_MODEL`) di `.env` server, restart backend.
-2. Robot online → tap lama → bicara, tunggu jawaban suara.
-3. Tes otomatis tanpa hardware: `cd backend && go test ./...`
+2. Robot online → tap lama → bicara; tap singkat untuk stop; coba potong jawaban Nemo.
+3. Tes otomatis: `cd backend && go test ./...`
 
 Kontrak framing: [01-architecture.md](01-architecture.md).
 

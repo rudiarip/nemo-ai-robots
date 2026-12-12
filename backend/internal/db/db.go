@@ -5,6 +5,7 @@ import (
         "fmt"
         "os"
         "path/filepath"
+        "strings"
         "sync"
         "time"
 )
@@ -31,7 +32,10 @@ type Device struct {
         Online    bool       `json:"online"`
         LastSeen  *time.Time `json:"last_seen,omitempty"`
         CreatedAt time.Time  `json:"created_at"`
+        Memory    []string   `json:"memory,omitempty"` // short facts Nemo remembers (max 8)
 }
+
+const maxDeviceMemory = 8
 
 func Open(path string) (*Store, error) {
         // accept *.db from env examples but store json alongside
@@ -203,4 +207,48 @@ func (s *Store) GetSetting(key, def string) string {
                 return v
         }
         return def
+}
+
+func (s *Store) GetMemory(id string) []string {
+        s.mu.Lock()
+        defer s.mu.Unlock()
+        for _, d := range s.data.Devices {
+                if d.ID == id {
+                        out := make([]string, len(d.Memory))
+                        copy(out, d.Memory)
+                        return out
+                }
+        }
+        return nil
+}
+
+func (s *Store) AppendMemory(id, fact string) ([]string, error) {
+        s.mu.Lock()
+        defer s.mu.Unlock()
+        fact = strings.TrimSpace(fact)
+        if fact == "" {
+                return nil, fmt.Errorf("empty fact")
+        }
+        if len(fact) > 120 {
+                fact = fact[:120]
+        }
+        for i := range s.data.Devices {
+                if s.data.Devices[i].ID != id {
+                        continue
+                }
+                mem := append([]string{}, s.data.Devices[i].Memory...)
+                lower := strings.ToLower(fact)
+                for _, m := range mem {
+                        if strings.ToLower(m) == lower {
+                                return mem, s.flushLocked()
+                        }
+                }
+                mem = append(mem, fact)
+                if len(mem) > maxDeviceMemory {
+                        mem = mem[len(mem)-maxDeviceMemory:]
+                }
+                s.data.Devices[i].Memory = mem
+                return mem, s.flushLocked()
+        }
+        return nil, fmt.Errorf("not found")
 }

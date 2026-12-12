@@ -43,6 +43,9 @@ const (
 	vadAwaitReply  = 7 * time.Second // hold mic after audioStreamEnd until reply/timeout
 	vadStartPeak   = 4500.0
 	vadHangPeak    = 2800.0
+	// While Nemo speaks, only forward mic if peak clears this (barge-in); quieter
+	// frames are treated as speaker echo.
+	bargePeak = 9000.0
 )
 
 type voiceSession struct {
@@ -243,7 +246,7 @@ func (v *voiceSession) logStats(ctx context.Context, deviceID string) {
 	}
 }
 
-func (v *voiceSession) micMuted() bool {
+func (v *voiceSession) playing() bool {
 	return len(v.ch) > 0 || time.Now().UnixNano() < v.speakUntil.Load()
 }
 
@@ -483,6 +486,7 @@ func (h *Hub) HandleDevice(w http.ResponseWriter, r *http.Request) {
 			h.startVoice(d)
 		case "session_end":
 			d.endVoice()
+			_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "idle"})
 			_ = d.writeJSON(map[string]string{"type": "session_end_ack"})
 		default:
 			log.Printf("device %s msg type=%s", device.ID, typ)
@@ -490,18 +494,43 @@ func (h *Hub) HandleDevice(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// forwardMic relays robot PCM16 @16 kHz to Gemini (half-duplex: muted while Nemo speaks).
+// flushPlayback drops queued speaker audio (local barge-in / Gemini interrupt).
+func (h *Hub) flushPlayback(d *deviceConn, vs *voiceSession, reason string) {
+	n := 0
+	for {
+		select {
+		case <-vs.ch:
+			n++
+		default:
+			vs.speakUntil.Store(0)
+			vs.awaitReplyUntil.Store(0)
+			vs.resetVAD()
+			_ = d.writeJSON(map[string]string{"type": "audio_flush"})
+			_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "listening"})
+			if n > 0 || reason != "" {
+				log.Printf("voice %s: flush playback (%s, dropped=%d)", d.id, reason, n)
+			}
+			return
+		}
+	}
+}
+
+// forwardMic relays robot PCM16 @16 kHz to Gemini. While Nemo speaks, quiet frames
+// are treated as echo; loud frames barge-in and flush the speaker queue.
 func (h *Hub) forwardMic(d *deviceConn, pcm []byte) {
 	vs := d.session()
 	if vs == nil || vs.gs == nil {
 		return
 	}
-	if vs.micMuted() {
-		vs.micMuted_.Add(1)
-		return
-	}
 	vs.noteArrival()
 	peak := vs.noteMic(pcm)
+	if vs.playing() {
+		if float64(peak) < bargePeak {
+			vs.micMuted_.Add(1)
+			return
+		}
+		h.flushPlayback(d, vs, "barge-in")
+	}
 	// After local end-of-speech, do not forward idle frames — that re-opens the turn.
 	if vs.holdMicForReply(peak, d.id) {
 		return
@@ -535,10 +564,11 @@ func (h *Hub) startVoice(d *deviceConn) {
 		},
 		OnTurnComplete: func() {
 			log.Printf("voice %s: turn complete", d.id)
+			_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "listening"})
 		},
 		OnAudio: func(pcm []byte) {
 			vs.outBytes.Add(int64(len(pcm)))
-			vs.prevOK.Store(false) // mic pauses while Nemo speaks; not a network gap
+			vs.prevOK.Store(false) // mic gaps while Nemo speaks are not network issues
 			vs.resetVAD()
 			if vs.replyPending.CompareAndSwap(true, false) {
 				if t := vs.vadEndedAt.Swap(0); t > 0 {
@@ -548,6 +578,7 @@ func (h *Hub) startVoice(d *deviceConn) {
 					log.Printf("voice %s: reply latency %d ms (last speech -> first Nemo audio; no local VAD end)",
 						d.id, time.Since(time.Unix(0, t)).Milliseconds())
 				}
+				_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "speaking"})
 			}
 			vs.speakUntil.Store(time.Now().Add(echoTail).UnixNano())
 			select {
@@ -556,14 +587,7 @@ func (h *Hub) startVoice(d *deviceConn) {
 			}
 		},
 		OnInterrupted: func() {
-			vs.resetVAD()
-			for {
-				select {
-				case <-vs.ch:
-				default:
-					return
-				}
-			}
+			h.flushPlayback(d, vs, "gemini-interrupt")
 		},
 		OnToolCall: func(name string, args map[string]any) map[string]any {
 			log.Printf("voice %s: tool %s %v", d.id, name, args)
@@ -585,11 +609,13 @@ func (h *Hub) startVoice(d *deviceConn) {
 				log.Printf("device %s gemini live closed: %v", d.id, err)
 				_ = d.writeJSON(map[string]string{"type": "error", "message": "gemini: " + err.Error()})
 			}
+			_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "idle"})
 			_ = d.writeJSON(map[string]string{"type": "session_end_ack"})
 		},
 	}
 
-	gs, err := h.gemini.StartSession(ctx, d.id, handlers)
+	mem := h.store.GetMemory(d.id)
+	gs, err := h.gemini.StartSession(ctx, d.id, handlers, mem)
 	if err != nil {
 		cancel()
 		log.Printf("device %s start voice: %v", d.id, err)
@@ -611,6 +637,7 @@ func (h *Hub) startVoice(d *deviceConn) {
 	}()
 
 	_ = d.writeJSON(map[string]string{"type": "session_start_ack"})
+	_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "listening"})
 }
 
 func (d *deviceConn) endVoice() {
@@ -707,6 +734,14 @@ func (h *Hub) handleTool(d *deviceConn, name string, args map[string]any) map[st
 			"weather_description": res.WeatherDescription,
 			"wind_speed_kmh":      res.WindSpeedKmh,
 		}
+
+	case "remember_fact":
+		fact, _ := args["fact"].(string)
+		mem, err := h.store.AppendMemory(d.id, fact)
+		if err != nil {
+			return map[string]any{"ok": false, "error": err.Error()}
+		}
+		return map[string]any{"ok": true, "stored": len(mem), "memory": mem}
 	}
 	return map[string]any{"ok": false, "error": "unknown tool " + name}
 }

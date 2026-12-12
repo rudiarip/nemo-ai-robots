@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "audio_i2s.h"
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
 #include "esp_log.h"
@@ -11,6 +12,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nemo_config.h"
+#include "oled.h"
 
 static const char *TAG = "ws";
 static esp_websocket_client_handle_t s_client;
@@ -104,6 +106,20 @@ static void handle_json(const char *text, int len)
     } else if (strcmp(type->valuestring, "session_end_ack") == 0) {
         s_session = false;
         ESP_LOGI(TAG, "session_end_ack");
+    } else if (strcmp(type->valuestring, "audio_flush") == 0) {
+        audio_flush();
+        ESP_LOGI(TAG, "audio_flush (barge-in)");
+    } else if (strcmp(type->valuestring, "voice_state") == 0) {
+        const cJSON *st = cJSON_GetObjectItem(root, "state");
+        if (cJSON_IsString(st)) {
+            if (strcmp(st->valuestring, "listening") == 0) {
+                oled_set_voice_state(OLED_VOICE_LISTEN);
+            } else if (strcmp(st->valuestring, "speaking") == 0) {
+                oled_set_voice_state(OLED_VOICE_SPEAK);
+            } else if (strcmp(st->valuestring, "idle") == 0) {
+                oled_set_voice_state(OLED_VOICE_OFF);
+            }
+        }
     } else if (strcmp(type->valuestring, "error") == 0) {
         const cJSON *msg = cJSON_GetObjectItem(root, "message");
         ESP_LOGW(TAG, "server error: %s", cJSON_IsString(msg) ? msg->valuestring : "?");

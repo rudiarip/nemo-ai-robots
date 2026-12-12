@@ -28,7 +28,7 @@ Binary production di `firmware/`:
 - Pin map board asli (`main/pins.h`)
 - OLED SSD1306 nyata (wajah 8 emosi + jam SNTP)
 - MPU6050 shake → `dizzy` (aman jika belum dipasang)
-- TTP223: tap singkat = cycle emosi; tahan lama = voice session
+- TTP223: tap singkat = mode cuaca/wajah (atau stop voice jika sesi aktif); double-tap = love; tahan lama = start/stop voice
 - Wi-Fi + SNTP + NVS
 - WebSocket: auth, heartbeat, `set_emotion`, PCM duplex
 - I2S mic 16 kHz + amp 24 kHz (aman jika amp/mic belum lengkap)

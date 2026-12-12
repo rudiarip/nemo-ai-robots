@@ -26,11 +26,12 @@ const (
 	SpeakerSampleRate = 24000
 )
 
-const liveSystemPrompt = "Kamu adalah Nemo, robot teman meja yang ramah dan ceria. " +
+const liveSystemPrompt = "Kamu adalah Nemo, robot teman meja yang ramah, ceria, dan terasa hidup. " +
 	"Jawab sangat singkat (1 kalimat, maksimal 2), natural, dalam bahasa yang dipakai pengguna (default Bahasa Indonesia). " +
 	"Mulai bicara segera setelah pengguna selesai — jangan diam atau berpikir keras. " +
 	"Setiap kali menjawab, panggil fungsi set_emotion sesuai suasana jawabanmu " +
 	"(happy, sad, surprised, sleepy, angry, love, suspicious, dizzy). " +
+	"Jika pengguna menyebut nama, preferensi, atau fakta penting tentang dirinya, panggil remember_fact. " +
 	"Jika pengguna bertanya cuaca, panggil get_weather lalu jelaskan hasilnya. " +
 	"Jika pengguna meminta mengganti ekspresi wajah, panggil set_emotion dengan emosi yang diminta."
 
@@ -190,6 +191,20 @@ func toolDeclarations() []map[string]any {
 					"description": "Ambil cuaca terkini di lokasi Nemo (suhu, kondisi, angin).",
 				},
 				{
+					"name":        "remember_fact",
+					"description": "Simpan fakta singkat tentang pengguna (nama, preferensi, kebiasaan) agar Nemo ingat di sesi berikutnya.",
+					"parameters": map[string]any{
+						"type": "OBJECT",
+						"properties": map[string]any{
+							"fact": map[string]any{
+								"type":        "STRING",
+								"description": "Satu fakta singkat, mis. \"nama pengguna adalah Rudi\".",
+							},
+						},
+						"required": []string{"fact"},
+					},
+				},
+				{
 					"name":        "set_display_mode",
 					"description": "Ganti tampilan layar: face (wajah), clock (jam), atau weather (cuaca).",
 					"parameters": map[string]any{
@@ -211,12 +226,12 @@ func toolDeclarations() []map[string]any {
 // StartSession opens a Gemini Live connection and waits for setupComplete.
 // If the configured model is rejected, it discovers a Live model available to
 // this API key and retries once (the choice is remembered and logged).
-func (c *LiveClient) StartSession(ctx context.Context, deviceID string, h SessionHandlers) (*LiveSession, error) {
+func (c *LiveClient) StartSession(ctx context.Context, deviceID string, h SessionHandlers, memory []string) (*LiveSession, error) {
 	if !c.Enabled() {
 		return nil, fmt.Errorf("GEMINI_API_KEY not configured")
 	}
 	model := c.liveModel()
-	s, err := c.openSession(ctx, deviceID, model, h)
+	s, err := c.openSession(ctx, deviceID, model, h, memory)
 	if err == nil || !isModelError(err) {
 		return s, err
 	}
@@ -231,7 +246,7 @@ func (c *LiveClient) StartSession(ctx context.Context, deviceID string, h Sessio
 	if alt == "" || alt == model {
 		return nil, err
 	}
-	s, err2 := c.openSession(ctx, deviceID, alt, h)
+	s, err2 := c.openSession(ctx, deviceID, alt, h, memory)
 	if err2 != nil {
 		return nil, err2
 	}
@@ -243,9 +258,25 @@ func (c *LiveClient) StartSession(ctx context.Context, deviceID string, h Sessio
 	return s, nil
 }
 
+func buildSystemPrompt(memory []string) string {
+	p := liveSystemPrompt
+	if len(memory) == 0 {
+		return p
+	}
+	p += " Fakta yang sudah kamu ingat tentang pengguna ini:"
+	for i, m := range memory {
+		if i >= 8 {
+			break
+		}
+		p += " (" + fmt.Sprintf("%d", i+1) + ") " + m + "."
+	}
+	p += " Pakai fakta ini secara natural bila relevan."
+	return p
+}
+
 // openSession asks for input/output transcripts (used for diagnostics) and
 // transparently retries without them if the model rejects those fields.
-func (c *LiveClient) openSession(ctx context.Context, deviceID, model string, h SessionHandlers) (*LiveSession, error) {
+func (c *LiveClient) openSession(ctx context.Context, deviceID, model string, h SessionHandlers, memory []string) (*LiveSession, error) {
 	// Most capable config first; degrade only when Gemini rejects the setup itself.
 	attempts := []struct {
 		transcribe, fastVAD bool
@@ -261,7 +292,7 @@ func (c *LiveClient) openSession(ctx context.Context, deviceID, model string, h 
 		if i > 0 {
 			log.Printf("gemini live: setup rejected (%v); retrying without %s", err, attempts[i].what)
 		}
-		s, err = c.openSessionOpts(ctx, deviceID, model, h, a.transcribe, a.fastVAD)
+		s, err = c.openSessionOpts(ctx, deviceID, model, h, memory, a.transcribe, a.fastVAD)
 		if err == nil || isModelError(err) || !strings.Contains(err.Error(), "gemini setup failed") {
 			return s, err
 		}
@@ -269,7 +300,7 @@ func (c *LiveClient) openSession(ctx context.Context, deviceID, model string, h 
 	return s, err
 }
 
-func (c *LiveClient) openSessionOpts(ctx context.Context, deviceID, model string, h SessionHandlers, transcribe, fastVAD bool) (*LiveSession, error) {
+func (c *LiveClient) openSessionOpts(ctx context.Context, deviceID, model string, h SessionHandlers, memory []string, transcribe, fastVAD bool) (*LiveSession, error) {
 	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
 	endpoint := c.liveURL()
 	if !strings.Contains(endpoint, "key=") {
@@ -294,7 +325,7 @@ func (c *LiveClient) openSessionOpts(ctx context.Context, deviceID, model string
 				"responseModalities": []string{"AUDIO"},
 			},
 			"systemInstruction": map[string]any{
-				"parts": []map[string]string{{"text": liveSystemPrompt}},
+				"parts": []map[string]string{{"text": buildSystemPrompt(memory)}},
 			},
 			"tools": toolDeclarations(),
 		},
@@ -305,11 +336,8 @@ func (c *LiveClient) openSessionOpts(ctx context.Context, deviceID, model string
 		inner["outputAudioTranscription"] = map[string]any{}
 	}
 	if fastVAD {
-		// Reply sooner after the user stops talking: the default waits about a
-		// second of silence before the model starts answering.
-		// Hybrid VAD: keep automatic start-of-speech, but the hub also sends
-		// audioStreamEnd after local silence so we do not wait the full server
-		// silence window (~800 ms default). silenceDurationMs is the fallback.
+		// Hybrid VAD + barge-in: local audioStreamEnd speeds turn-end; INTERRUPT
+		// lets clear user speech cancel Nemo mid-reply.
 		inner["realtimeInputConfig"] = map[string]any{
 			"automaticActivityDetection": map[string]any{
 				"startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
@@ -317,6 +345,7 @@ func (c *LiveClient) openSessionOpts(ctx context.Context, deviceID, model string
 				"prefixPaddingMs":          40,
 				"silenceDurationMs":        300,
 			},
+			"activityHandling": "START_OF_ACTIVITY_INTERRUPTS",
 		}
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
