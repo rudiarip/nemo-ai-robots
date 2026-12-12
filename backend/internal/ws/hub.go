@@ -32,16 +32,17 @@ const (
 	// enough for LAN jitter without adding a half-second of reply lag.
 	playFrameBytes = 1920 // 40 ms @ 24 kHz PCM16 mono
 	playLead       = 320 * time.Millisecond
-	// Mic stays muted after playback so speaker bleed cannot barge-in / cut replies.
-	echoTail = 280 * time.Millisecond
+	// Mic stays muted briefly after playback so speaker bleed cannot barge-in,
+	// without adding a long dead-zone before the user's next turn.
+	echoTail = 140 * time.Millisecond
 
 	// End-of-speech: short real pause, then EOS once. Debounce still blocks thrash
 	// (peak ~8k tails) that used to chop phrases and delay Gemini 8–14s.
-	vadPostPlay    = 220 * time.Millisecond
+	vadPostPlay    = 80 * time.Millisecond
 	vadEndSilence  = 380 * time.Millisecond
 	vadMinSpeech   = 260 * time.Millisecond
 	vadEndDebounce = 1100 * time.Millisecond
-	vadAwaitReply  = 8 * time.Second
+	vadAwaitReply  = 5 * time.Second
 	vadEosLockout  = 900 * time.Millisecond // ignore soft barge right after EOS
 
 	// Start/hang use RMS (energy). Peak is a plosive assist + hard barge only —

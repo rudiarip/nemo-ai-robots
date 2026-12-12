@@ -307,13 +307,13 @@ int ws_client_send_pcm(const uint8_t *data, int len)
     if (!ws_client_mic_tx_allowed()) {
         return -1;
     }
-    /* One in-flight send. Cap wait so a stuck TLS write cannot starve I2S mic
-     * reads for many seconds (DMA overflow → uplink gaps). */
+    /* One in-flight send. Keep timeout generous enough that a 2–3s Wi-Fi/TLS
+     * jitter spike does not trigger fatal transport_poll_write(0) disconnects. */
     if (xSemaphoreTake(s_send_mu, 0) != pdTRUE) {
         return -1;
     }
     int64_t t0 = now_ms();
-    int n = esp_websocket_client_send_bin(s_client, (const char *)data, len, pdMS_TO_TICKS(2500));
+    int n = esp_websocket_client_send_bin(s_client, (const char *)data, len, pdMS_TO_TICKS(8000));
     int dt = (int)(now_ms() - t0);
     xSemaphoreGive(s_send_mu);
     if (n < 0) {

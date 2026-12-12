@@ -30,7 +30,7 @@ static float s_dc_prev_x, s_dc_prev_y;
 #define PLAY_SLOT_BYTES 1920     /* 40 ms @ 24 kHz PCM16 mono */
 #define PLAY_PREBUFFER_FRAMES 3  /* ~120 ms before first sample */
 #define PLAY_PREBUFFER_MAX_MS 200
-#define PLAY_TAIL_MS 280         /* keep mic TX off briefly after speech */
+#define PLAY_TAIL_MS 150         /* keep mic TX off briefly after speech */
 
 typedef struct {
     uint8_t slot;
