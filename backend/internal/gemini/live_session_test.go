@@ -103,7 +103,7 @@ func TestLiveSessionRoundTrip(t *testing.T) {
 			return map[string]any{"ok": true}
 		},
 		OnClose: func(err error) { closed <- err },
-	}, nil)
+	}, nil, "Waktu lokal pengguna sekarang (Asia/Jakarta): Sabtu 21:00, periode malam.")
 	if err != nil {
 		t.Fatalf("StartSession: %v", err)
 	}
@@ -230,7 +230,7 @@ func TestStartSessionFallsBackToDiscoveredModel(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	s, err := c.StartSession(ctx, "d", SessionHandlers{}, nil)
+	s, err := c.StartSession(ctx, "d", SessionHandlers{}, nil, "")
 	if err != nil {
 		t.Fatalf("StartSession: %v", err)
 	}
@@ -249,7 +249,7 @@ func TestStartSessionFallsBackToDiscoveredModel(t *testing.T) {
 
 func TestStartSessionWithoutKey(t *testing.T) {
 	c := New("", "")
-	if _, err := c.StartSession(context.Background(), "d", SessionHandlers{}, nil); err == nil {
+	if _, err := c.StartSession(context.Background(), "d", SessionHandlers{}, nil, ""); err == nil {
 		t.Fatal("expected error without API key")
 	}
 }

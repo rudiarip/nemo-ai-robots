@@ -35,7 +35,8 @@ const liveSystemPrompt = "Kamu adalah Nemo, robot teman meja yang hangat dan ter
 	"Emosi: happy, sad, surprised, sleepy, angry, love, suspicious, dizzy. " +
 	"Jika pengguna sebut nama/preferensi/fakta penting, panggil remember_fact. " +
 	"Jika ditanya cuaca, panggil get_weather lalu jawab singkat. " +
-	"Jika diminta ganti ekspresi, panggil set_emotion saja."
+	"Jika diminta ganti ekspresi, panggil set_emotion saja. " +
+	"Salam dan obrolan harus sesuai waktu lokal di system instruction — jangan salah periode hari."
 
 // SessionHandlers receives events from a live Gemini session.
 type SessionHandlers struct {
@@ -228,12 +229,12 @@ func toolDeclarations() []map[string]any {
 // StartSession opens a Gemini Live connection and waits for setupComplete.
 // If the configured model is rejected, it discovers a Live model available to
 // this API key and retries once (the choice is remembered and logged).
-func (c *LiveClient) StartSession(ctx context.Context, deviceID string, h SessionHandlers, memory []string) (*LiveSession, error) {
+func (c *LiveClient) StartSession(ctx context.Context, deviceID string, h SessionHandlers, memory []string, localeHint string) (*LiveSession, error) {
 	if !c.Enabled() {
 		return nil, fmt.Errorf("GEMINI_API_KEY not configured")
 	}
 	model := c.liveModel()
-	s, err := c.openSession(ctx, deviceID, model, h, memory)
+	s, err := c.openSession(ctx, deviceID, model, h, memory, localeHint)
 	if err == nil || !isModelError(err) {
 		return s, err
 	}
@@ -248,7 +249,7 @@ func (c *LiveClient) StartSession(ctx context.Context, deviceID string, h Sessio
 	if alt == "" || alt == model {
 		return nil, err
 	}
-	s, err2 := c.openSession(ctx, deviceID, alt, h, memory)
+	s, err2 := c.openSession(ctx, deviceID, alt, h, memory, localeHint)
 	if err2 != nil {
 		return nil, err2
 	}
@@ -260,8 +261,39 @@ func (c *LiveClient) StartSession(ctx context.Context, deviceID string, h Sessio
 	return s, nil
 }
 
-func buildSystemPrompt(memory []string) string {
+// LocalTimeHint builds a Bahasa Indonesia time-of-day note for the system prompt.
+// tz should be an IANA name from settings (e.g. Asia/Jakarta).
+func LocalTimeHint(tz string) string {
+	if strings.TrimSpace(tz) == "" {
+		tz = "Asia/Jakarta"
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		loc = time.FixedZone("WIB", 7*3600)
+		tz = "WIB"
+	}
+	now := time.Now().In(loc)
+	period := "malam"
+	switch h := now.Hour(); {
+	case h >= 4 && h < 11:
+		period = "pagi"
+	case h >= 11 && h < 15:
+		period = "siang"
+	case h >= 15 && h < 18:
+		period = "sore"
+	}
+	hari := []string{"Minggu", "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu"}
+	return fmt.Sprintf(
+		"Waktu lokal pengguna sekarang (%s): %s %02d:%02d, periode %s. "+
+			"Pakai salam yang cocok (selamat %s); jangan mengucapkan selamat pagi/siang/sore yang salah.",
+		tz, hari[int(now.Weekday())], now.Hour(), now.Minute(), period, period)
+}
+
+func buildSystemPrompt(memory []string, localeHint string) string {
 	p := liveSystemPrompt
+	if localeHint = strings.TrimSpace(localeHint); localeHint != "" {
+		p += " " + localeHint
+	}
 	if len(memory) == 0 {
 		return p
 	}
@@ -278,7 +310,7 @@ func buildSystemPrompt(memory []string) string {
 
 // openSession asks for input/output transcripts (used for diagnostics) and
 // transparently retries without them if the model rejects those fields.
-func (c *LiveClient) openSession(ctx context.Context, deviceID, model string, h SessionHandlers, memory []string) (*LiveSession, error) {
+func (c *LiveClient) openSession(ctx context.Context, deviceID, model string, h SessionHandlers, memory []string, localeHint string) (*LiveSession, error) {
 	// Most capable config first; degrade only when Gemini rejects the setup itself.
 	attempts := []struct {
 		transcribe, fastVAD bool
@@ -294,7 +326,7 @@ func (c *LiveClient) openSession(ctx context.Context, deviceID, model string, h 
 		if i > 0 {
 			log.Printf("gemini live: setup rejected (%v); retrying without %s", err, attempts[i].what)
 		}
-		s, err = c.openSessionOpts(ctx, deviceID, model, h, memory, a.transcribe, a.fastVAD)
+		s, err = c.openSessionOpts(ctx, deviceID, model, h, memory, localeHint, a.transcribe, a.fastVAD)
 		if err == nil || isModelError(err) || !strings.Contains(err.Error(), "gemini setup failed") {
 			return s, err
 		}
@@ -302,7 +334,7 @@ func (c *LiveClient) openSession(ctx context.Context, deviceID, model string, h 
 	return s, err
 }
 
-func (c *LiveClient) openSessionOpts(ctx context.Context, deviceID, model string, h SessionHandlers, memory []string, transcribe, fastVAD bool) (*LiveSession, error) {
+func (c *LiveClient) openSessionOpts(ctx context.Context, deviceID, model string, h SessionHandlers, memory []string, localeHint string, transcribe, fastVAD bool) (*LiveSession, error) {
 	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
 	endpoint := c.liveURL()
 	if !strings.Contains(endpoint, "key=") {
@@ -327,7 +359,7 @@ func (c *LiveClient) openSessionOpts(ctx context.Context, deviceID, model string
 				"responseModalities": []string{"AUDIO"},
 			},
 			"systemInstruction": map[string]any{
-				"parts": []map[string]string{{"text": buildSystemPrompt(memory)}},
+				"parts": []map[string]string{{"text": buildSystemPrompt(memory, localeHint)}},
 			},
 			"tools": toolDeclarations(),
 		},

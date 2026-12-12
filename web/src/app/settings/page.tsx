@@ -103,6 +103,9 @@ export default function SettingsPage() {
       <form className="stack" onSubmit={onSave}>
         <label className="muted">Timezone</label>
         <input value={s.timezone} onChange={(e) => setS({ ...s, timezone: e.target.value })} />
+        <p className="muted" style={{ marginTop: 4 }}>
+          Dipakai untuk salam (pagi/siang/sore/malam) saat sesi suara. Contoh: Asia/Jakarta.
+        </p>
 
         <label className="muted">Default emotion</label>
         <select

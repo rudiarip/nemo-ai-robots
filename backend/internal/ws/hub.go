@@ -3,6 +3,7 @@ package ws
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"math"
 	"net/http"
@@ -679,7 +680,16 @@ func (h *Hub) startVoice(d *deviceConn) {
 	}
 
 	mem := h.store.GetMemory(d.id)
-	gs, err := h.gemini.StartSession(ctx, d.id, handlers, mem)
+	tz := "Asia/Jakarta"
+	if h.store != nil {
+		tz = h.store.GetSetting("timezone", tz)
+	}
+	locale := gemini.LocalTimeHint(tz)
+	if h.weatherLoc != nil {
+		lat, lon := h.weatherLoc()
+		locale += fmt.Sprintf(" Lokasi cuaca terdaftar sekitar lat %.4f, lon %.4f.", lat, lon)
+	}
+	gs, err := h.gemini.StartSession(ctx, d.id, handlers, mem, locale)
 	if err != nil {
 		cancel()
 		log.Printf("device %s start voice: %v", d.id, err)
