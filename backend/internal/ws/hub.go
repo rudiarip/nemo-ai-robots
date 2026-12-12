@@ -33,11 +33,14 @@ const (
 	// Mic stays muted briefly after playback so the speaker is not heard as the user.
 	echoTail = 200 * time.Millisecond
 
-	// Local end-of-speech (hybrid VAD). Desk speech is only a bit above room noise
-	// (log peaks ~550 talking vs ~400 idle), so we track a noise floor and require
-	// a relative rise — works before and after the firmware mic gain bump.
-	vadEndSilence = 320 * time.Millisecond
-	vadMinSpeech  = 280 * time.Millisecond
+	// Hybrid VAD after mic gain (~3.5x): idle peak ~1.5–2.2k / rms ~450–550,
+	// real speech peak ~8–30k / rms ~1.5–3.5k. Absolute floors matter more than
+	// the old pre-gain relative thresholds.
+	vadEndSilence = 400 * time.Millisecond
+	vadMinSpeech  = 450 * time.Millisecond
+	vadPostPlay   = 450 * time.Millisecond // ignore new starts right after Nemo finishes
+	vadStartPeak  = 4500.0
+	vadHangPeak   = 2800.0
 )
 
 type voiceSession struct {
@@ -56,8 +59,9 @@ type voiceSession struct {
 	outBytes   atomic.Int64 // model audio received from Gemini
 	sentFrames atomic.Int64 // audio frames written to the robot
 
-	// reply latency: time from the last loud mic frame to the first model audio of a turn
-	lastLoud     atomic.Int64 // unix nano of last mic frame with speech-level peak
+	// reply latency: prefer local end-of-speech → first model audio (more honest than lastLoud)
+	lastLoud     atomic.Int64 // unix nano of last in-speech mic frame
+	vadEndedAt   atomic.Int64 // unix nano when we sent audioStreamEnd
 	replyPending atomic.Bool
 
 	// mic arrival jitter: largest gap between consecutive mic packets (ms, per log tick)
@@ -116,34 +120,43 @@ func (v *voiceSession) noteMic(pcm []byte) int64 {
 	return peak
 }
 
-// isSpeech classifies a mic frame against the adaptive noise floor.
+// isSpeech classifies a mic frame. After gain, idle must NOT count as speech.
 func (v *voiceSession) isSpeech(peak int64) bool {
 	p := float64(peak)
 	if !v.vadTalking {
 		if v.noiseEMA < 1 {
 			v.noiseEMA = p
-		} else {
-			v.noiseEMA = 0.95*v.noiseEMA + 0.05*p
+		} else if p < vadStartPeak {
+			// Only learn the floor from non-speech frames.
+			v.noiseEMA = 0.96*v.noiseEMA + 0.04*p
 		}
-		// Need a clear rise over idle noise (and a small absolute floor).
-		// Tuned for desk logs: idle ~400, talking ~550–600 (before mic gain bump).
-		return p > v.noiseEMA*1.12+60 && p >= 280
+		return p >= vadStartPeak || (p > v.noiseEMA*2.3 && p >= 3200)
 	}
-	// Hangover: stay in-speech until level falls close to the frozen noise floor.
-	return p > v.noiseEMA*1.05+30 && p >= 220
+	return p >= vadHangPeak || p > v.noiseEMA*1.7
 }
 
 // noteSpeech drives hybrid VAD: after local silence, ask Gemini to finalize the turn now.
 func (v *voiceSession) noteSpeech(peak int64, deviceID string) {
 	now := time.Now()
+	// Right after Nemo speaks, speaker bleed / room ring looks loud — don't start a turn.
+	if !v.vadTalking && now.UnixNano() < v.speakUntil.Load()+int64(vadPostPlay) {
+		if peak < int64(vadStartPeak) {
+			if v.noiseEMA < 1 {
+				v.noiseEMA = float64(peak)
+			} else {
+				v.noiseEMA = 0.96*v.noiseEMA + 0.04*float64(peak)
+			}
+		}
+		return
+	}
 	if v.isSpeech(peak) {
 		v.lastLoud.Store(now.UnixNano())
-		v.replyPending.Store(true)
 		v.vadLastLoud = now
 		if !v.vadTalking {
 			v.vadTalking = true
 			v.vadEnded = false
 			v.vadSpeechAt = now
+			log.Printf("voice %s: local VAD speech start (peak=%d noise=%.0f)", deviceID, peak, v.noiseEMA)
 		}
 		return
 	}
@@ -155,6 +168,8 @@ func (v *voiceSession) noteSpeech(peak int64, deviceID string) {
 	}
 	v.vadEnded = true
 	v.vadTalking = false
+	v.vadEndedAt.Store(now.UnixNano())
+	v.replyPending.Store(true)
 	if err := v.gs.SendAudioStreamEnd(); err != nil {
 		log.Printf("voice %s: audioStreamEnd: %v", deviceID, err)
 		return
@@ -487,8 +502,11 @@ func (h *Hub) startVoice(d *deviceConn) {
 			vs.prevOK.Store(false) // mic pauses while Nemo speaks; not a network gap
 			vs.resetVAD()
 			if vs.replyPending.CompareAndSwap(true, false) {
-				if t := vs.lastLoud.Load(); t > 0 {
-					log.Printf("voice %s: reply latency %d ms (last speech -> first Nemo audio)",
+				if t := vs.vadEndedAt.Swap(0); t > 0 {
+					log.Printf("voice %s: reply latency %d ms (local end-of-speech -> first Nemo audio)",
+						d.id, time.Since(time.Unix(0, t)).Milliseconds())
+				} else if t := vs.lastLoud.Load(); t > 0 {
+					log.Printf("voice %s: reply latency %d ms (last speech -> first Nemo audio; no local VAD end)",
 						d.id, time.Since(time.Unix(0, t)).Milliseconds())
 				}
 			}

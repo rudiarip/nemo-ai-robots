@@ -236,14 +236,14 @@ int audio_read_mic(int16_t *buf, int max_samples)
     }
     int samples = (int)(bytes_read / sizeof(int32_t));
 
-    /* INMP441: 24-bit in 32-bit slot. >>15 is near unity; desk speech was peaking ~500
-     * which is too quiet for Gemini VAD — apply ~3.5x after the DC blocker. */
+    /* INMP441: 24-bit in 32-bit slot. >>15 is near unity; desk speech needs a boost
+     * for Gemini VAD, but 3.5x clipped hard (peak 32767) — use 2.5x. */
     for (int i = 0; i < samples; i++) {
         float x = (float)(raw[i] >> 15);
         float y = x - s_dc_prev_x + 0.995f * s_dc_prev_y;
         s_dc_prev_x = x;
         s_dc_prev_y = y;
-        y *= 3.5f;
+        y *= 2.5f;
         if (y > 32767.0f) {
             y = 32767.0f;
         } else if (y < -32768.0f) {
