@@ -40,7 +40,7 @@ const (
 	vadEndSilence  = 550 * time.Millisecond
 	vadMinSpeech   = 650 * time.Millisecond
 	vadEndDebounce = 1200 * time.Millisecond
-	vadAwaitReply  = 6 * time.Second
+	vadAwaitReply  = 12 * time.Second
 	vadStartPeak   = 7200.0
 	vadHangPeak    = 3000.0
 )
@@ -154,6 +154,13 @@ func (v *voiceSession) holdIdleMic(peak int64, deviceID string) bool {
 	}
 	now := time.Now().UnixNano()
 	if now >= until {
+		// Still waiting for Nemo: keep dropping idle PCM. Opening the mic here
+		// used to flood Gemini mid-think and push first audio out another few seconds.
+		if v.replyPending.Load() {
+			v.awaitReplyUntil.Store(time.Now().Add(vadAwaitReply).UnixNano())
+			log.Printf("voice %s: extend idle-gate (still awaiting reply)", deviceID)
+			return true
+		}
 		v.awaitReplyUntil.Store(0)
 		log.Printf("voice %s: resume mic (await-reply timeout)", deviceID)
 		return false
