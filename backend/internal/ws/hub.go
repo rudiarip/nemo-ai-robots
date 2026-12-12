@@ -31,18 +31,18 @@ const (
 	// 40 ms frames and stay ~350 ms ahead of real time so Wi-Fi/tunnel hiccups are absorbed
 	// without padding the start of every reply.
 	playFrameBytes = 1920 // 40 ms @ 24 kHz PCM16 mono
-	playLead       = 350 * time.Millisecond
+	playLead       = 200 * time.Millisecond
 	// Mic stays muted after playback so speaker bleed cannot barge-in / cut replies.
-	echoTail = 400 * time.Millisecond
+	echoTail = 350 * time.Millisecond
 
-	// After a solid pause, stop forwarding IDLE mic so Gemini can end the turn.
-	// Do NOT call audioStreamEnd — mid-phrase pauses were firing EOS, then
-	// "continued speech" + gemini-interrupt loops caused 10–30s dead air.
-	vadPostPlay    = 500 * time.Millisecond
-	vadEndSilence  = 900 * time.Millisecond
-	vadMinSpeech   = 700 * time.Millisecond
-	vadEndDebounce = 1500 * time.Millisecond
-	vadAwaitReply  = 15 * time.Second
+	// After a solid pause: audioStreamEnd (Gemini was waiting forever when we only
+	// stopped packets) + gate idle mic. Silence must be long enough to avoid
+	// mid-phrase EOS → interrupt loops (was ~10–30s dead air with eager EOS).
+	vadPostPlay    = 400 * time.Millisecond
+	vadEndSilence  = 550 * time.Millisecond
+	vadMinSpeech   = 450 * time.Millisecond
+	vadEndDebounce = 900 * time.Millisecond
+	vadAwaitReply  = 8 * time.Second
 	vadStartPeak   = 7200.0
 	vadHangPeak    = 3000.0
 )
@@ -148,8 +148,8 @@ func (v *voiceSession) clearAwaitReply() {
 	v.awaitReplyUntil.Store(0)
 }
 
-// holdIdleMic drops quiet frames after a local pause so Gemini sees silence.
-// Speech peaks reopen the mic immediately (no audioStreamEnd / interrupt loop).
+// holdIdleMic drops quiet frames after end-of-speech so noise cannot barge-in
+// while Gemini generates. Loud peaks reopen the mic (continued speech).
 func (v *voiceSession) holdIdleMic(peak int64, deviceID string) bool {
 	until := v.awaitReplyUntil.Load()
 	if until == 0 {
@@ -157,11 +157,7 @@ func (v *voiceSession) holdIdleMic(peak int64, deviceID string) bool {
 	}
 	now := time.Now().UnixNano()
 	if now >= until {
-		if v.replyPending.Load() {
-			v.awaitReplyUntil.Store(time.Now().Add(vadAwaitReply).UnixNano())
-			log.Printf("voice %s: extend idle-gate (still awaiting reply)", deviceID)
-			return true
-		}
+		// One shot — do not extend forever (that left the mic muted for 15s+).
 		v.awaitReplyUntil.Store(0)
 		log.Printf("voice %s: resume mic (await-reply timeout)", deviceID)
 		return false
@@ -182,7 +178,15 @@ func (v *voiceSession) armIdleGate(now time.Time, deviceID string, utteranceMS i
 	v.replyPending.Store(true)
 	v.vadLastEnd = now
 	v.awaitReplyUntil.Store(now.Add(vadAwaitReply).UnixNano())
-	log.Printf("voice %s: local silence (%d ms) -> gate idle mic (no audioStreamEnd)",
+	// Stopping packets alone is NOT silence to Gemini Live — without this, replies
+	// often sat 5–15s until some other timeout. Mid-phrase protection is the longer
+	// vadEndSilence / debounce above.
+	if v.gs != nil {
+		if err := v.gs.SendAudioStreamEnd(); err != nil {
+			log.Printf("voice %s: audioStreamEnd: %v", deviceID, err)
+		}
+	}
+	log.Printf("voice %s: local silence (%d ms) -> audioStreamEnd + idle gate",
 		deviceID, utteranceMS)
 }
 
