@@ -36,18 +36,17 @@ const (
 	// Mic stays muted after playback so speaker bleed cannot barge-in / cut replies.
 	echoTail = 350 * time.Millisecond
 
-	// After a solid pause: audioStreamEnd (Gemini was waiting forever when we only
-	// stopped packets) + gate idle mic. Silence must be long enough to avoid
-	// mid-phrase EOS → interrupt loops (was ~10–30s dead air with eager EOS).
-	vadPostPlay    = 400 * time.Millisecond
-	vadEndSilence  = 550 * time.Millisecond
-	vadMinSpeech   = 450 * time.Millisecond
-	vadEndDebounce = 900 * time.Millisecond
-	vadAwaitReply = 8 * time.Second
-	vadStartPeak  = 7200.0
-	vadHangPeak   = 3000.0
-	// Reopen after EOS a bit easier than a fresh utterance, so quiet tails/"continued
-	// speech" are not stuck behind the idle gate (log showed muted=36 mid-phrase).
+	// After a solid pause: audioStreamEnd + gate. Keep pause long enough to avoid
+	// mid-phrase EOS, but short — room noise used to keep hang open for 10–14s.
+	vadPostPlay    = 350 * time.Millisecond
+	vadEndSilence  = 400 * time.Millisecond
+	vadMinSpeech   = 280 * time.Millisecond
+	vadEndDebounce = 650 * time.Millisecond
+	vadAwaitReply  = 8 * time.Second
+	vadStartPeak   = 7200.0
+	vadHangPeak    = 3000.0
+	vadHangMax     = 4800.0 // cap: desk noise ~3–4k must NOT keep the utterance open
+	// Reopen after EOS a bit easier than a fresh utterance.
 	vadBargePeak = 5200.0
 )
 
@@ -87,6 +86,7 @@ type voiceSession struct {
 	vadLastLoud time.Time
 	vadLastEnd  time.Time
 	noiseEMA    float64
+	lastMicErr  atomic.Int64 // rate-limit mic→gemini error logs
 }
 
 // noteArrival tracks the gap between consecutive (unmuted) mic packets.
@@ -132,8 +132,20 @@ func (v *voiceSession) noteMic(pcm []byte) int64 {
 	return peak
 }
 
-// isSpeech classifies a mic frame. After gain, idle must NOT count as speech.
-// Starts require absolute vadStartPeak only (no relative 3200 floor).
+// hangThreshold is the level that keeps an utterance open. Absolute vadHangPeak
+// alone was too low vs desk noise (~3–4k), so VAD never saw "silence" for 10–14s.
+func (v *voiceSession) hangThreshold() float64 {
+	h := v.noiseEMA * 1.4
+	if h < vadHangPeak {
+		h = vadHangPeak
+	}
+	if h > vadHangMax {
+		h = vadHangMax
+	}
+	return h
+}
+
+// isSpeech classifies a mic frame. Starts require vadStartPeak; hang is adaptive.
 func (v *voiceSession) isSpeech(peak int64) bool {
 	p := float64(peak)
 	if !v.vadTalking {
@@ -145,7 +157,7 @@ func (v *voiceSession) isSpeech(peak int64) bool {
 		}
 		return p >= vadStartPeak
 	}
-	return p >= vadHangPeak || p > v.noiseEMA*1.7
+	return p >= v.hangThreshold()
 }
 
 func (v *voiceSession) clearAwaitReply() {
@@ -586,6 +598,8 @@ func (h *Hub) runMicPump(ctx context.Context, d *deviceConn, vs *voiceSession) {
 }
 
 // forwardMic relays robot PCM16 @16 kHz to Gemini (half-duplex while Nemo speaks).
+// Idle room tone is NEVER uploaded — it starved Gemini writes (i/o timeout storms)
+// and delayed turn-end. Only in-utterance frames go up; EOS ends the turn.
 func (h *Hub) forwardMic(d *deviceConn, vs *voiceSession, pcm []byte) {
 	if vs == nil || vs.gs == nil {
 		return
@@ -594,17 +608,29 @@ func (h *Hub) forwardMic(d *deviceConn, vs *voiceSession, pcm []byte) {
 		vs.micMuted_.Add(1)
 		return
 	}
-	vs.noteArrival()
 	peak := vs.noteMic(pcm)
 	if vs.holdIdleMic(peak, d.id) {
 		vs.micMuted_.Add(1)
 		return
 	}
-	if err := vs.gs.SendAudio(pcm); err != nil {
-		log.Printf("device %s mic->gemini: %v", d.id, err)
+
+	vs.noteSpeech(peak, d.id)
+
+	// Awaiting reply after EOS, or idle between turns: drop.
+	if vs.awaitReplyUntil.Load() != 0 || !vs.vadTalking {
+		vs.micMuted_.Add(1)
 		return
 	}
-	vs.noteSpeech(peak, d.id)
+
+	vs.noteArrival()
+	if err := vs.gs.SendAudio(pcm); err != nil {
+		now := time.Now().UnixNano()
+		prev := vs.lastMicErr.Swap(now)
+		if now-prev > int64(2*time.Second) {
+			log.Printf("device %s mic->gemini: %v", d.id, err)
+		}
+		return
+	}
 }
 
 func (h *Hub) startVoice(d *deviceConn) {

@@ -31,6 +31,7 @@ const liveSystemPrompt = "Kamu adalah Nemo, robot teman meja yang hangat dan ter
 	"Prioritas: mulai BICARA dulu secepat mungkin setelah user selesai, baru tools. " +
 	"Jangan diam lama, jangan over-explain, jangan ulang salam; guyon = 1 punchline pendek. " +
 	"JANGAN mengucapkan arahan emosi di audio (ketawa/gembira/tersenyum/dll). " +
+	"WAJIB: mulai audio jawaban SEBELUM tool call; set_emotion/get_weather boleh menyusul, jangan diam menunggu tool. " +
 	"Panggil set_emotion SETELAH atau sambil menjawab, jangan tunda audio demi tool. " +
 	"Emosi: happy, sad, surprised, sleepy, angry, love, suspicious, dizzy. " +
 	"Jika pengguna sebut nama/preferensi/fakta penting, panggil remember_fact. " +
@@ -556,8 +557,8 @@ func (s *LiveSession) SendAudio(pcm []byte) error {
 		return errors.New("session closed")
 	default:
 	}
-	// Keep mic writes snappy: a 5s stall here used to block the robot WS reader
-	// (before async mic pump) and still backs up micCh under load.
+	// Short deadline: a stuck Gemini socket must not block the mic pump (was 800ms
+	// × backlog → multi-second gaps and timeout storms).
 	return s.writeJSONDeadline(map[string]any{
 		"realtimeInput": map[string]any{
 			"audio": map[string]any{
@@ -565,7 +566,7 @@ func (s *LiveSession) SendAudio(pcm []byte) error {
 				"mimeType": fmt.Sprintf("audio/pcm;rate=%d", MicSampleRate),
 			},
 		},
-	}, 800*time.Millisecond)
+	}, 250*time.Millisecond)
 }
 
 // SendAudioStreamEnd tells Gemini the user finished speaking (hybrid VAD).

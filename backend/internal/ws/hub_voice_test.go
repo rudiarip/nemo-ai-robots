@@ -15,6 +15,19 @@ import (
 	"github.com/rudiarip/nemo-ai-robots/backend/internal/gemini"
 )
 
+// loudPCM returns PCM16 LE samples loud enough to pass vadStartPeak.
+func loudPCM(n int) []byte {
+	if n < 2 {
+		n = 2
+	}
+	n &^= 1
+	b := make([]byte, n)
+	for i := 0; i < n; i += 2 {
+		b[i], b[i+1] = 0x00, 0x40 // 16384
+	}
+	return b
+}
+
 // Fake Gemini: after the first mic audio, replies with 0.2 s of audio and a set_emotion call.
 func newFakeGemini(t *testing.T, micFrames chan int) *httptest.Server {
 	up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
@@ -109,8 +122,8 @@ func TestHubVoiceSession(t *testing.T) {
 		t.Fatalf("session_start: %v", m)
 	}
 
-	// Mic audio goes up -> Gemini replies.
-	_ = dev.WriteMessage(websocket.BinaryMessage, make([]byte, 640))
+	// Mic audio goes up -> Gemini replies (must exceed vadStartPeak; idle frames are dropped).
+	_ = dev.WriteMessage(websocket.BinaryMessage, loudPCM(640))
 	select {
 	case <-micFrames:
 	case <-time.After(3 * time.Second):
@@ -151,7 +164,7 @@ func TestHubVoiceSession(t *testing.T) {
 	for len(micFrames) > 0 {
 		<-micFrames
 	}
-	_ = dev.WriteMessage(websocket.BinaryMessage, make([]byte, 640))
+	_ = dev.WriteMessage(websocket.BinaryMessage, loudPCM(640))
 	select {
 	case <-micFrames:
 		t.Fatal("mic audio should be muted right after playback")

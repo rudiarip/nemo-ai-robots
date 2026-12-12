@@ -24,6 +24,7 @@ func TestIsSpeechPostGainLevels(t *testing.T) {
 		t.Fatal("peak at vadStartPeak should start")
 	}
 	v.vadTalking = true
+	v.noiseEMA = 2000 // quiet desk; hang ~= vadHangPeak
 	if !v.isSpeech(3000) {
 		t.Fatal("hang peak should keep utterance open")
 	}
@@ -70,5 +71,20 @@ func TestResetVAD(t *testing.T) {
 	v.resetVAD()
 	if v.vadTalking || v.vadEnded {
 		t.Fatal("resetVAD must clear talking and ended")
+	}
+}
+
+func TestHangThresholdCapsRoomNoise(t *testing.T) {
+	v := &voiceSession{vadTalking: true, noiseEMA: 3200}
+	h := v.hangThreshold()
+	if h > vadHangMax+0.1 {
+		t.Fatalf("hang=%.0f exceeds cap", h)
+	}
+	// Desk noise ~3500 must end the utterance (was stuck 10–14s at hang=3000).
+	if v.isSpeech(3500) {
+		t.Fatalf("peak 3500 should be below hang %.0f", h)
+	}
+	if !v.isSpeech(5000) {
+		t.Fatal("peak 5000 should stay in utterance")
 	}
 }
