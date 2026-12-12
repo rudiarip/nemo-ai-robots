@@ -49,6 +49,22 @@ func TestHoldIdleMic(t *testing.T) {
 	}
 }
 
+func TestHoldIdleMicKeepsGateOnTimeout(t *testing.T) {
+	v := &voiceSession{}
+	v.replyPending.Store(true)
+	v.awaitReplyUntil.Store(time.Now().Add(-time.Second).UnixNano()) // already expired
+	if !v.holdIdleMic(3500, "dev") {
+		t.Fatal("expired await with replyPending must keep holding (no noise flood)")
+	}
+	if v.awaitReplyUntil.Load() == 0 {
+		t.Fatal("deadline should refresh while still awaiting reply")
+	}
+	// Barge-in still wins.
+	if v.holdIdleMic(6000, "dev") {
+		t.Fatal("vadBargePeak must reopen")
+	}
+}
+
 func TestResetVAD(t *testing.T) {
 	v := &voiceSession{vadTalking: true, vadEnded: true}
 	v.resetVAD()

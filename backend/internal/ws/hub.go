@@ -43,9 +43,12 @@ const (
 	vadEndSilence  = 550 * time.Millisecond
 	vadMinSpeech   = 450 * time.Millisecond
 	vadEndDebounce = 900 * time.Millisecond
-	vadAwaitReply  = 8 * time.Second
-	vadStartPeak   = 7200.0
-	vadHangPeak    = 3000.0
+	vadAwaitReply = 8 * time.Second
+	vadStartPeak  = 7200.0
+	vadHangPeak   = 3000.0
+	// Reopen after EOS a bit easier than a fresh utterance, so quiet tails/"continued
+	// speech" are not stuck behind the idle gate (log showed muted=36 mid-phrase).
+	vadBargePeak = 5200.0
 )
 
 type voiceSession struct {
@@ -151,22 +154,30 @@ func (v *voiceSession) clearAwaitReply() {
 
 // holdIdleMic drops quiet frames after end-of-speech so noise cannot barge-in
 // while Gemini generates. Loud peaks reopen the mic (continued speech).
+//
+// IMPORTANT: do NOT reopen on timer alone. After audioStreamEnd, idle room noise
+// (peaks ~3–4k) looks like activity to Gemini and can add 10–20s before a reply.
 func (v *voiceSession) holdIdleMic(peak int64, deviceID string) bool {
 	until := v.awaitReplyUntil.Load()
 	if until == 0 {
 		return false
 	}
-	now := time.Now().UnixNano()
-	if now >= until {
-		// One shot — do not extend forever (that left the mic muted for 15s+).
-		v.awaitReplyUntil.Store(0)
-		log.Printf("voice %s: resume mic (await-reply timeout)", deviceID)
-		return false
-	}
-	if float64(peak) >= vadStartPeak {
+	if float64(peak) >= vadBargePeak {
 		v.awaitReplyUntil.Store(0)
 		v.vadEnded = false
 		log.Printf("voice %s: resume mic (continued speech peak=%d)", deviceID, peak)
+		return false
+	}
+	now := time.Now().UnixNano()
+	if now >= until {
+		if v.replyPending.Load() {
+			// Stay gated; refresh deadline so we only log once per window.
+			v.awaitReplyUntil.Store(now + int64(vadAwaitReply))
+			log.Printf("voice %s: keep idle-gate (awaiting reply, skip noise flood)", deviceID)
+			return true
+		}
+		v.awaitReplyUntil.Store(0)
+		log.Printf("voice %s: resume mic (await-reply done)", deviceID)
 		return false
 	}
 	return true
@@ -184,11 +195,16 @@ func (v *voiceSession) armIdleGate(now time.Time, deviceID string, utteranceMS i
 	// vadEndSilence / debounce above.
 	if v.gs != nil {
 		if err := v.gs.SendAudioStreamEnd(); err != nil {
-			log.Printf("voice %s: audioStreamEnd: %v", deviceID, err)
+			log.Printf("voice %s: audioStreamEnd FAILED after %d ms speech: %v",
+				deviceID, utteranceMS, err)
+		} else {
+			log.Printf("voice %s: local silence (%d ms) -> audioStreamEnd + idle gate",
+				deviceID, utteranceMS)
 		}
+	} else {
+		log.Printf("voice %s: local silence (%d ms) -> idle gate (no session)",
+			deviceID, utteranceMS)
 	}
-	log.Printf("voice %s: local silence (%d ms) -> audioStreamEnd + idle gate",
-		deviceID, utteranceMS)
 }
 
 // noteSpeech: after a long pause, gate idle mic only (Gemini owns turn-end).
@@ -622,6 +638,8 @@ func (h *Hub) startVoice(d *deviceConn) {
 		},
 		OnTurnComplete: func() {
 			log.Printf("voice %s: turn complete", d.id)
+			vs.clearAwaitReply()
+			vs.replyPending.Store(false)
 			vs.speakAnnounced.Store(false)
 			vs.thinkAnnounced.Store(false)
 			_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "settle"})
