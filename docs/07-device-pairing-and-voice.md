@@ -24,10 +24,10 @@
    (atau otomatis setelah 10 menit)
 
 Catatan perilaku:
-- **Barge-in**: saat Nemo bicara, bicara lebih keras memutus audio (`audio_flush`);
-  echo pelan diabaikan. Gemini juga bisa `INTERRUPT` sendiri.
-- OLED idle: pupil melirik sendiri, happy punya sparkle/blush; goyang lembut
-  dari tidur → bangun happy.
+- **Half-duplex**: mic dimute saat Nemo bicara (+echo tail). Tunggu selesai, baru
+  bicara lagi — barge-in lokal dimatikan karena echo speaker sering memutus jawaban.
+- OLED idle: pupil melirik sendiri, happy punya sparkle/blush; goyang/tap dari
+  sleepy → bangun happy.
 - Jika Gemini gagal, robot dapat `error` + `session_end_ack` (lihat log backend).
 
 Cara tes:

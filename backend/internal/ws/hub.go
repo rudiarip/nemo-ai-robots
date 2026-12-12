@@ -41,11 +41,8 @@ const (
 	vadPostPlay    = 450 * time.Millisecond // ignore new starts right after Nemo finishes
 	vadEndDebounce = 1800 * time.Millisecond
 	vadAwaitReply  = 7 * time.Second // hold mic after audioStreamEnd until reply/timeout
-	vadStartPeak   = 4500.0
-	vadHangPeak    = 2800.0
-	// While Nemo speaks, only forward mic if peak clears this (barge-in); quieter
-	// frames are treated as speaker echo.
-	bargePeak = 9000.0
+	vadStartPeak = 5500.0 // room/echo spikes were ~5k and re-opened turns mid-await
+	vadHangPeak  = 2800.0
 )
 
 type voiceSession struct {
@@ -146,19 +143,16 @@ func (v *voiceSession) isSpeech(peak int64) bool {
 }
 
 // holdMicForReply is true while we are waiting for Nemo's reply after audioStreamEnd.
-// Idle PCM must not keep flowing to Gemini or the turn can re-open / stall.
-// Clears on clear absolute speech, await timeout, or when OnAudio clears awaitReplyUntil.
+// Idle/noise PCM must not keep flowing or the turn re-opens and latency explodes.
+// Only OnAudio (resetVAD) or await timeout clears the hold — not mid-await "speech"
+// spikes (those were often echo/noise and caused fragment loops).
 func (v *voiceSession) holdMicForReply(peak int64, deviceID string) bool {
+	_ = peak
 	until := v.awaitReplyUntil.Load()
 	if until == 0 {
 		return false
 	}
 	now := time.Now().UnixNano()
-	if float64(peak) >= vadStartPeak {
-		v.awaitReplyUntil.Store(0)
-		log.Printf("voice %s: resume mic (clear speech during await, peak=%d)", deviceID, peak)
-		return false
-	}
 	if now >= until {
 		v.awaitReplyUntil.Store(0)
 		log.Printf("voice %s: resume mic (await-reply timeout)", deviceID)
@@ -246,7 +240,9 @@ func (v *voiceSession) logStats(ctx context.Context, deviceID string) {
 	}
 }
 
-func (v *voiceSession) playing() bool {
+// micMuted is half-duplex: while Nemo's audio is queued/playing (+ echo tail),
+// drop mic so speaker bleed cannot barge-in and cut the reply short.
+func (v *voiceSession) micMuted() bool {
 	return len(v.ch) > 0 || time.Now().UnixNano() < v.speakUntil.Load()
 }
 
@@ -494,7 +490,8 @@ func (h *Hub) HandleDevice(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// flushPlayback drops queued speaker audio (local barge-in / Gemini interrupt).
+// flushPlayback drops queued speaker audio (Gemini interrupt only — local barge-in
+// was too eager: speaker echo looked like user speech and cut every reply).
 func (h *Hub) flushPlayback(d *deviceConn, vs *voiceSession, reason string) {
 	n := 0
 	for {
@@ -515,22 +512,18 @@ func (h *Hub) flushPlayback(d *deviceConn, vs *voiceSession, reason string) {
 	}
 }
 
-// forwardMic relays robot PCM16 @16 kHz to Gemini. While Nemo speaks, quiet frames
-// are treated as echo; loud frames barge-in and flush the speaker queue.
+// forwardMic relays robot PCM16 @16 kHz to Gemini (half-duplex while Nemo speaks).
 func (h *Hub) forwardMic(d *deviceConn, pcm []byte) {
 	vs := d.session()
 	if vs == nil || vs.gs == nil {
 		return
 	}
+	if vs.micMuted() {
+		vs.micMuted_.Add(1)
+		return
+	}
 	vs.noteArrival()
 	peak := vs.noteMic(pcm)
-	if vs.playing() {
-		if float64(peak) < bargePeak {
-			vs.micMuted_.Add(1)
-			return
-		}
-		h.flushPlayback(d, vs, "barge-in")
-	}
 	// After local end-of-speech, do not forward idle frames — that re-opens the turn.
 	if vs.holdMicForReply(peak, d.id) {
 		return

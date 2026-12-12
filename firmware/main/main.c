@@ -38,6 +38,16 @@ static void mark_activity(void)
     s_last_activity_ms = now_ms();
 }
 
+/* Any intentional touch should wake Nemo from the idle sleepy face. */
+static void wake_if_sleepy(void)
+{
+    if (strcmp(oled_get_emotion(), "sleepy") == 0) {
+        oled_set_emotion("happy");
+        ws_client_send_state("happy", oled_get_display_mode());
+        ESP_LOGI(TAG, "wake from sleepy -> happy");
+    }
+}
+
 static void on_emotion(const char *emotion)
 {
     oled_set_emotion(emotion);
@@ -230,9 +240,11 @@ static void mic_stream_task(void *arg)
                     }
                 }
                 filled += n;
-                if (filled >= samples) {
-                    /* Always upload during a session so the server can barge-in.
-                     * Echo is filtered server-side (high peak while Nemo speaks). */
+                if (audio_playback_active()) {
+                    /* Half-duplex: while Nemo talks, drain mic but do not upload.
+                     * Speaker echo was barging-in and cutting every reply short. */
+                    filled = 0;
+                } else if (filled >= samples) {
                     int64_t t0 = now_ms();
                     int sent = ws_client_send_pcm((const uint8_t *)buf, filled * (int)sizeof(int16_t));
                     int dt = (int)(now_ms() - t0);
@@ -315,6 +327,7 @@ static void app_loop(void *arg)
                 mark_activity();
                 ESP_LOGI(TAG, "touch short -> session_end");
             } else if (rx == RX_IDLE || rx == RX_SAD) {
+                wake_if_sleepy();
                 const char *mode = oled_get_display_mode();
                 if (strcmp(mode, "face") == 0) {
                     oled_set_display_mode("weather");
@@ -331,6 +344,7 @@ static void app_loop(void *arg)
         /* long tap: start / stop listening */
         if (touch_long_pressed()) {
             tap_pending = false;
+            wake_if_sleepy();
             if (ws_client_session_active()) {
                 end_voice_session();
                 ESP_LOGI(TAG, "touch long -> session_end");

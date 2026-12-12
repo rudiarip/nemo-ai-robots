@@ -7,7 +7,6 @@ import (
 
 func TestIsSpeechPostGainLevels(t *testing.T) {
 	v := &voiceSession{}
-	// Warm noise around post-gain idle (~2000 peak, noiseEMA drifts toward it).
 	for i := 0; i < 80; i++ {
 		if v.isSpeech(2000) {
 			t.Fatalf("idle peak 2000 must not start speech (noiseEMA=%.1f)", v.noiseEMA)
@@ -16,18 +15,13 @@ func TestIsSpeechPostGainLevels(t *testing.T) {
 	if v.noiseEMA < 1500 || v.noiseEMA > 2200 {
 		t.Fatalf("noiseEMA=%.1f after idle warmup", v.noiseEMA)
 	}
-	// Relative spikes in the 3200–4400 band must NOT start (absolute-only).
-	for _, peak := range []int64{3200, 3800, 4400, 4499} {
+	for _, peak := range []int64{3200, 4400, 5499} {
 		if v.isSpeech(peak) {
-			t.Fatalf("peak %d must not start speech with absolute-only start", peak)
+			t.Fatalf("peak %d must not start speech", peak)
 		}
 	}
-	if !v.isSpeech(4500) {
+	if !v.isSpeech(5500) {
 		t.Fatalf("peak at vadStartPeak should start (noiseEMA=%.1f)", v.noiseEMA)
-	}
-	v.vadTalking = false
-	if !v.isSpeech(12000) {
-		t.Fatalf("speech peak 12000 should start (noiseEMA=%.1f)", v.noiseEMA)
 	}
 	v.vadTalking = true
 	if !v.isSpeech(9000) {
@@ -51,17 +45,14 @@ func TestHoldMicForReply(t *testing.T) {
 	if !v.holdMicForReply(2000, "dev") {
 		t.Fatal("idle during await must hold mic")
 	}
-	if !v.holdMicForReply(4400, "dev") {
-		t.Fatal("sub-start peak during await must still hold")
+	// Loud spikes must NOT clear the hold (that caused fragment loops / 8–15s latency).
+	if !v.holdMicForReply(9000, "dev") {
+		t.Fatal("speech-like peak during await must still hold")
 	}
-	if v.holdMicForReply(5000, "dev") {
-		t.Fatal("clear absolute speech must resume")
-	}
-	if v.awaitReplyUntil.Load() != 0 {
-		t.Fatal("awaitReplyUntil should clear on barge-in")
+	if v.awaitReplyUntil.Load() == 0 {
+		t.Fatal("awaitReplyUntil must stay set until timeout or OnAudio")
 	}
 
-	// Timeout path
 	v.awaitReplyUntil.Store(time.Now().Add(-time.Millisecond).UnixNano())
 	if v.holdMicForReply(2000, "dev") {
 		t.Fatal("expired await must resume")
