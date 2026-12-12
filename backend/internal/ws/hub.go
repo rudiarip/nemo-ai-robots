@@ -1093,6 +1093,7 @@ func (h *Hub) runPacer(ctx context.Context, d *deviceConn, vs *voiceSession) {
 		// Re-open uplink after reply; ESP still blocks while play queue drains.
 		d.setMicTx(true)
 		_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "listening"})
+		log.Printf("voice %s: playback done -> listening (mic_tx=true)", d.id)
 	}
 
 	for {

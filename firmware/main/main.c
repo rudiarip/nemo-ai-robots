@@ -239,24 +239,32 @@ static void mic_stream_task(void *arg)
         if (audio_capture_enabled() && ws_client_session_active()) {
             /* NOTE: FreeRTOS tick is 10 ms here (CONFIG_FREERTOS_HZ=100), so any
              * pdMS_TO_TICKS(<10) is 0 ticks = no sleep at all. Always yield >= 1 tick. */
-            int n = audio_read_mic(buf + filled, samples - filled);
-            if (n > 0) {
-                read_ok++;
-                for (int i = filled; i < filled + n; i++) {
-                    int a = buf[i] < 0 ? -buf[i] : buf[i];
-                    if (a > peak) {
-                        peak = a;
+            if (!ws_client_mic_tx_allowed()) {
+                /* Keep draining I2S RX while muted so DMA stays fresh and no stale
+                 * speaker echo is uploaded when mic_tx flips back on. */
+                int n = audio_read_mic(buf, samples < 320 ? samples : 320);
+                if (n <= 0) {
+                    vTaskDelay(1);
+                }
+                filled = 0;
+            } else {
+                if (filled < samples) {
+                    int n = audio_read_mic(buf + filled, samples - filled);
+                    if (n > 0) {
+                        read_ok++;
+                        for (int i = filled; i < filled + n; i++) {
+                            int a = buf[i] < 0 ? -buf[i] : buf[i];
+                            if (a > peak) {
+                                peak = a;
+                            }
+                        }
+                        filled += n;
+                    } else {
+                        read_empty++;
+                        vTaskDelay(1);
                     }
                 }
-                filled += n;
-                if (!ws_client_mic_tx_allowed()) {
-                    /* Keep one fresh packet ready — never wipe mid-packet (that made
-                     * gap_max multi-second when mic_tx flipped back on). */
-                    if (filled >= samples) {
-                        memmove(buf, buf + (filled - samples), (size_t)samples * sizeof(int16_t));
-                        filled = samples;
-                    }
-                } else if (filled >= samples) {
+                if (filled >= samples) {
                     int64_t t0 = now_ms();
                     int sent = ws_client_send_pcm((const uint8_t *)buf, filled * (int)sizeof(int16_t));
                     int dt = (int)(now_ms() - t0);
@@ -268,13 +276,11 @@ static void mic_stream_task(void *arg)
                         filled = 0;
                     } else {
                         send_fail++;
-                        /* Keep the packet; retry next loop after a short yield. */
+                        /* Keep the packet; next iteration retries send without calling
+                         * audio_read_mic(..., 0). */
                         vTaskDelay(1);
                     }
                 }
-            } else {
-                read_empty++;
-                vTaskDelay(1);
             }
             if (now_ms() - last_log >= 2000) {
                 ESP_LOGI(TAG, "mic: ready=%d read_ok=%d empty=%d i2s_err=0x%x sent=%d send_fail=%d peak=%d max_send_ms=%d",
