@@ -48,7 +48,10 @@ func TestHoldSoftMic(t *testing.T) {
 	if !v.holdSoftMic(9000, "dev") {
 		t.Fatal("mid noise during await must still hold")
 	}
-	if v.holdSoftMic(13000, "dev") {
+	if !v.holdSoftMic(13000, "dev") {
+		t.Fatal("13k must still hold (barge threshold is higher)")
+	}
+	if v.holdSoftMic(19000, "dev") {
 		t.Fatal("barge-in peak must clear hold")
 	}
 	if v.awaitReplyUntil.Load() != 0 {

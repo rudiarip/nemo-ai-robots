@@ -33,17 +33,16 @@ const (
 	// Mic stays muted after playback so speaker bleed cannot barge-in / re-open turns.
 	echoTail = 450 * time.Millisecond
 
-	// Hybrid turn-end: local silence → audioStreamEnd, then gate soft mic briefly so
-	// room noise cannot interrupt Gemini mid-think (that caused 7–18s “dead” waits).
-	// Loud barge-in still clears the gate. No long 7s hold.
-	vadPostPlay    = 600 * time.Millisecond
-	vadEndSilence  = 320 * time.Millisecond
-	vadMinSpeech   = 500 * time.Millisecond
-	vadEndDebounce = 900 * time.Millisecond
-	vadAwaitReply  = 3500 * time.Millisecond
-	vadStartPeak   = 7200.0 // idle/echo spikes were ~5–7k and kept reopening turns
+	// Hybrid turn-end: local silence → audioStreamEnd, then soft-gate mic until reply
+	// (or one nudge). Opening mic too early let idle noise delay Gemini another 5–7s.
+	vadPostPlay    = 550 * time.Millisecond
+	vadEndSilence  = 250 * time.Millisecond // snappier turn-end
+	vadMinSpeech   = 450 * time.Millisecond
+	vadEndDebounce = 700 * time.Millisecond
+	vadAwaitReply  = 8 * time.Second
+	vadStartPeak   = 7200.0
 	vadHangPeak    = 3000.0
-	vadBargePeak   = 12000.0
+	vadBargePeak   = 18000.0 // don't clear gate on ordinary loud speech mid-wait
 )
 
 type voiceSession struct {
@@ -68,8 +67,9 @@ type voiceSession struct {
 	replyPending   atomic.Bool
 	speakAnnounced atomic.Bool // true after voice_state=speaking for this reply
 	thinkAnnounced atomic.Bool
+	awaitNudged    atomic.Bool // one re-EOS if still waiting after first await window
 
-	// After EOS / heard, drop soft mic until reply, barge-in, or short timeout.
+	// After EOS, drop soft mic until reply / real barge-in / final timeout.
 	awaitReplyUntil atomic.Int64 // unix nano; 0 = not gating
 
 	// mic arrival jitter: largest gap between consecutive mic packets (ms, per log tick)
@@ -171,6 +171,16 @@ func (v *voiceSession) holdSoftMic(peak int64, deviceID string) bool {
 	}
 	now := time.Now().UnixNano()
 	if now >= until {
+		// Still expecting audio: nudge Gemini once and keep noise out.
+		if v.replyPending.Load() && v.awaitNudged.CompareAndSwap(false, true) && v.gs != nil {
+			if err := v.gs.SendAudioStreamEnd(); err != nil {
+				log.Printf("voice %s: re-EOS nudge: %v", deviceID, err)
+			} else {
+				log.Printf("voice %s: await timeout, reply pending — re-EOS, keep soft-gate", deviceID)
+			}
+			v.armAwaitReply(vadAwaitReply)
+			return true
+		}
 		v.awaitReplyUntil.Store(0)
 		log.Printf("voice %s: resume mic (await-reply timeout)", deviceID)
 		return false
@@ -178,6 +188,7 @@ func (v *voiceSession) holdSoftMic(peak int64, deviceID string) bool {
 	if float64(peak) >= vadBargePeak {
 		v.awaitReplyUntil.Store(0)
 		v.vadEnded = false
+		v.awaitNudged.Store(false)
 		log.Printf("voice %s: resume mic (barge-in peak=%d)", deviceID, peak)
 		return false
 	}
@@ -228,6 +239,7 @@ func (v *voiceSession) noteSpeech(peak int64, deviceID string) {
 		return
 	}
 	v.vadLastEnd = now
+	v.awaitNudged.Store(false)
 	v.armAwaitReply(vadAwaitReply)
 	v.thinkAnnounced.Store(false)
 	log.Printf("voice %s: end-of-speech (utterance %d ms) -> audioStreamEnd; soft-gate mic",
@@ -595,6 +607,7 @@ func (h *Hub) startVoice(d *deviceConn) {
 			vs.outBytes.Add(int64(len(pcm)))
 			vs.prevOK.Store(false) // mic gaps while Nemo speaks are not network issues
 			vs.clearAwaitReply()
+			vs.awaitNudged.Store(false)
 			vs.resetVAD()
 			vs.thinkAnnounced.Store(false)
 			if vs.replyPending.CompareAndSwap(true, false) {
