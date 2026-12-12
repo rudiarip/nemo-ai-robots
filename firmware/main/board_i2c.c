@@ -1,6 +1,10 @@
 #include "board_i2c.h"
 
+#include "driver/gpio.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "pins.h"
 
 static const char *TAG = "i2c";
@@ -58,10 +62,72 @@ esp_err_t board_i2c_add_device(uint8_t addr_7bit, i2c_master_dev_handle_t *dev_o
     return i2c_master_bus_add_device(s_bus, &dev_cfg, dev_out);
 }
 
+/* Standard I2C bus recovery: a slave interrupted mid-transfer (e.g. the ESP32 was reset)
+ * can hold SDA low forever. Clock SCL up to 16 times until SDA is released, then send STOP.
+ * Returns true if SDA is high afterwards. Requires SCL to be high/free. */
+static bool i2c_bus_recover(gpio_num_t sda, gpio_num_t scl)
+{
+    gpio_set_direction(scl, GPIO_MODE_INPUT_OUTPUT_OD);
+    gpio_set_direction(sda, GPIO_MODE_INPUT_OUTPUT_OD);
+    gpio_set_level(scl, 1);
+    gpio_set_level(sda, 1);
+    esp_rom_delay_us(10);
+
+    for (int i = 0; i < 16 && !gpio_get_level(sda); i++) {
+        gpio_set_level(scl, 0);
+        esp_rom_delay_us(10);
+        gpio_set_level(scl, 1);
+        esp_rom_delay_us(10);
+    }
+    if (!gpio_get_level(sda)) {
+        return false;
+    }
+    /* STOP condition: SDA low -> high while SCL is high */
+    gpio_set_level(sda, 0);
+    esp_rom_delay_us(10);
+    gpio_set_level(scl, 1);
+    esp_rom_delay_us(10);
+    gpio_set_level(sda, 1);
+    esp_rom_delay_us(10);
+    return gpio_get_level(sda) != 0;
+}
+
 esp_err_t board_i2c_mpu_init(void)
 {
     if (s_mpu_ready) {
         return ESP_OK;
+    }
+
+    /* Wiring check: with pull-ups on and nothing driving, both lines must read HIGH.
+     * A LOW line = short to GND, or an unpowered module clamping the bus. */
+    const gpio_num_t pins[2] = {PIN_MPU_I2C_SDA, PIN_MPU_I2C_SCL};
+    for (int i = 0; i < 2; i++) {
+        gpio_reset_pin(pins[i]);
+        gpio_set_direction(pins[i], GPIO_MODE_INPUT);
+        gpio_set_pull_mode(pins[i], GPIO_PULLUP_ONLY);
+    }
+    vTaskDelay(pdMS_TO_TICKS(20));
+    int sda = gpio_get_level(PIN_MPU_I2C_SDA);
+    int scl = gpio_get_level(PIN_MPU_I2C_SCL);
+    if (sda && scl) {
+        ESP_LOGI(TAG, "MPU bus idle levels OK (SDA=1 SCL=1)");
+    } else {
+        ESP_LOGW(TAG, "MPU bus line stuck LOW: SDA(GPIO%d)=%d SCL(GPIO%d)=%d", PIN_MPU_I2C_SDA, sda,
+                 PIN_MPU_I2C_SCL, scl);
+        if (scl && !sda) {
+            /* Most common cause: the MPU is holding SDA after an interrupted transfer. */
+            if (i2c_bus_recover(PIN_MPU_I2C_SDA, PIN_MPU_I2C_SCL)) {
+                ESP_LOGI(TAG, "MPU bus recovered: SDA released after SCL clocking");
+            } else {
+                ESP_LOGW(TAG,
+                         "SDA still LOW after recovery -> SDA shorted to GND / wrong pin, or MPU "
+                         "module damaged/unpowered. Unplug the SDA wire: if GPIO%d then reads HIGH, "
+                         "the module is the culprit; power-cycle (unplug USB) and re-check VCC/GND.",
+                         PIN_MPU_I2C_SDA);
+            }
+        } else {
+            ESP_LOGW(TAG, "SCL is LOW: short to GND or wrong pin on GPIO%d", PIN_MPU_I2C_SCL);
+        }
     }
 
     i2c_master_bus_config_t cfg = {
@@ -82,6 +148,22 @@ esp_err_t board_i2c_mpu_init(void)
     s_mpu_ready = true;
     ESP_LOGI(TAG, "MPU I2C ready SDA=%d SCL=%d", PIN_MPU_I2C_SDA, PIN_MPU_I2C_SCL);
     return ESP_OK;
+}
+
+esp_err_t board_i2c_probe(uint8_t addr_7bit)
+{
+    if (!s_ready) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return i2c_master_probe(s_bus, addr_7bit, 50);
+}
+
+esp_err_t board_i2c_mpu_probe(uint8_t addr_7bit)
+{
+    if (!s_mpu_ready) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return i2c_master_probe(s_mpu_bus, addr_7bit, 50);
 }
 
 esp_err_t board_i2c_mpu_add_device(uint8_t addr_7bit, i2c_master_dev_handle_t *dev_out)

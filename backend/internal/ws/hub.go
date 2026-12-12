@@ -25,12 +25,19 @@ var upgrader = websocket.Upgrader{
 
 const (
 	maxVoiceSession = 10 * time.Minute
-	// Firmware play queue holds 24 frames (~1 s) behind a ~160 ms jitter buffer; send
-	// 40 ms frames and stay ~600 ms ahead of real time so Wi-Fi/tunnel hiccups are absorbed.
+	// Firmware play queue holds 24 frames (~1 s) behind a ~80 ms jitter buffer; send
+	// 40 ms frames and stay ~350 ms ahead of real time so Wi-Fi/tunnel hiccups are absorbed
+	// without padding the start of every reply.
 	playFrameBytes = 1920 // 40 ms @ 24 kHz PCM16 mono
-	playLead       = 600 * time.Millisecond
+	playLead       = 350 * time.Millisecond
 	// Mic stays muted briefly after playback so the speaker is not heard as the user.
-	echoTail = 300 * time.Millisecond
+	echoTail = 200 * time.Millisecond
+
+	// Local end-of-speech (hybrid VAD). Desk speech is only a bit above room noise
+	// (log peaks ~550 talking vs ~400 idle), so we track a noise floor and require
+	// a relative rise — works before and after the firmware mic gain bump.
+	vadEndSilence = 320 * time.Millisecond
+	vadMinSpeech  = 280 * time.Millisecond
 )
 
 type voiceSession struct {
@@ -57,6 +64,13 @@ type voiceSession struct {
 	lastArr atomic.Int64 // unix nano of previous accepted packet
 	prevOK  atomic.Bool  // lastArr is valid (reset when Nemo speaks)
 	maxGap  atomic.Int64
+
+	// Hybrid VAD (only touched from the device mic path while unmuted).
+	vadTalking  bool
+	vadEnded    bool
+	vadSpeechAt time.Time // when the current utterance started
+	vadLastLoud time.Time // last frame that looked like speech
+	noiseEMA    float64   // idle peak floor
 }
 
 // noteArrival tracks the gap between consecutive (unmuted) mic packets.
@@ -75,11 +89,8 @@ func (v *voiceSession) noteArrival() {
 	v.prevOK.Store(true)
 }
 
-// speechPeak is the PCM16 peak above which a mic frame counts as "user is talking".
-const speechPeak = 3000
-
-// noteMic records level stats for a PCM16 LE mic frame.
-func (v *voiceSession) noteMic(pcm []byte) {
+// noteMic records level stats for a PCM16 LE mic frame and returns its peak.
+func (v *voiceSession) noteMic(pcm []byte) int64 {
 	v.micFrames.Add(1)
 	v.micBytes.Add(int64(len(pcm)))
 	var peak, sumSq int64
@@ -102,10 +113,59 @@ func (v *voiceSession) noteMic(pcm []byte) {
 	}
 	v.micSumSq.Add(sumSq)
 	v.micSamples.Add(int64(n))
-	if peak >= speechPeak {
-		v.lastLoud.Store(time.Now().UnixNano())
-		v.replyPending.Store(true)
+	return peak
+}
+
+// isSpeech classifies a mic frame against the adaptive noise floor.
+func (v *voiceSession) isSpeech(peak int64) bool {
+	p := float64(peak)
+	if !v.vadTalking {
+		if v.noiseEMA < 1 {
+			v.noiseEMA = p
+		} else {
+			v.noiseEMA = 0.95*v.noiseEMA + 0.05*p
+		}
+		// Need a clear rise over idle noise (and a small absolute floor).
+		// Tuned for desk logs: idle ~400, talking ~550–600 (before mic gain bump).
+		return p > v.noiseEMA*1.12+60 && p >= 280
 	}
+	// Hangover: stay in-speech until level falls close to the frozen noise floor.
+	return p > v.noiseEMA*1.05+30 && p >= 220
+}
+
+// noteSpeech drives hybrid VAD: after local silence, ask Gemini to finalize the turn now.
+func (v *voiceSession) noteSpeech(peak int64, deviceID string) {
+	now := time.Now()
+	if v.isSpeech(peak) {
+		v.lastLoud.Store(now.UnixNano())
+		v.replyPending.Store(true)
+		v.vadLastLoud = now
+		if !v.vadTalking {
+			v.vadTalking = true
+			v.vadEnded = false
+			v.vadSpeechAt = now
+		}
+		return
+	}
+	if !v.vadTalking || v.vadEnded || v.gs == nil {
+		return
+	}
+	if now.Sub(v.vadSpeechAt) < vadMinSpeech || now.Sub(v.vadLastLoud) < vadEndSilence {
+		return
+	}
+	v.vadEnded = true
+	v.vadTalking = false
+	if err := v.gs.SendAudioStreamEnd(); err != nil {
+		log.Printf("voice %s: audioStreamEnd: %v", deviceID, err)
+		return
+	}
+	log.Printf("voice %s: local VAD end-of-speech (utterance %d ms, noise=%.0f) -> audioStreamEnd",
+		deviceID, now.Sub(v.vadSpeechAt).Milliseconds(), v.noiseEMA)
+}
+
+func (v *voiceSession) resetVAD() {
+	v.vadTalking = false
+	v.vadEnded = false
 }
 
 // logStats prints one diagnostic line per interval while the session is open.
@@ -391,10 +451,12 @@ func (h *Hub) forwardMic(d *deviceConn, pcm []byte) {
 		return
 	}
 	vs.noteArrival()
-	vs.noteMic(pcm)
+	peak := vs.noteMic(pcm)
 	if err := vs.gs.SendAudio(pcm); err != nil {
 		log.Printf("device %s mic->gemini: %v", d.id, err)
+		return
 	}
+	vs.noteSpeech(peak, d.id)
 }
 
 func (h *Hub) startVoice(d *deviceConn) {
@@ -423,6 +485,7 @@ func (h *Hub) startVoice(d *deviceConn) {
 		OnAudio: func(pcm []byte) {
 			vs.outBytes.Add(int64(len(pcm)))
 			vs.prevOK.Store(false) // mic pauses while Nemo speaks; not a network gap
+			vs.resetVAD()
 			if vs.replyPending.CompareAndSwap(true, false) {
 				if t := vs.lastLoud.Load(); t > 0 {
 					log.Printf("voice %s: reply latency %d ms (last speech -> first Nemo audio)",
@@ -436,6 +499,7 @@ func (h *Hub) startVoice(d *deviceConn) {
 			}
 		},
 		OnInterrupted: func() {
+			vs.resetVAD()
 			for {
 				select {
 				case <-vs.ch:

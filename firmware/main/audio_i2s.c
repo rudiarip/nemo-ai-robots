@@ -30,9 +30,9 @@ typedef struct {
 /* Jitter buffer: Wi-Fi + tunnel deliver audio in bursts. Start playing only once a few
  * frames are queued, and drop back to "buffering" after an underrun instead of stuttering. */
 #define PLAY_QUEUE_SLOTS 24      /* 24 x 40 ms = ~1 s of audio */
-#define PLAY_PREBUFFER_FRAMES 4  /* ~160 ms before playback starts */
-#define PLAY_PREBUFFER_MAX_MS 300
-#define PLAY_TAIL_MS 300         /* mic stays muted this long after the last write */
+#define PLAY_PREBUFFER_FRAMES 2  /* ~80 ms before playback starts (snappier first word) */
+#define PLAY_PREBUFFER_MAX_MS 200
+#define PLAY_TAIL_MS 200         /* mic stays muted this long after the last write */
 
 static volatile uint32_t s_last_play_tick;
 static volatile bool s_playing;
@@ -236,12 +236,14 @@ int audio_read_mic(int16_t *buf, int max_samples)
     }
     int samples = (int)(bytes_read / sizeof(int32_t));
 
-    /* The INMP441 carries a DC offset: x2 gain (>>15) + one-pole DC blocker, saturating. */
+    /* INMP441: 24-bit in 32-bit slot. >>15 is near unity; desk speech was peaking ~500
+     * which is too quiet for Gemini VAD — apply ~3.5x after the DC blocker. */
     for (int i = 0; i < samples; i++) {
         float x = (float)(raw[i] >> 15);
         float y = x - s_dc_prev_x + 0.995f * s_dc_prev_y;
         s_dc_prev_x = x;
         s_dc_prev_y = y;
+        y *= 3.5f;
         if (y > 32767.0f) {
             y = 32767.0f;
         } else if (y < -32768.0f) {

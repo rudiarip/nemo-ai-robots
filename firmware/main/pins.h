@@ -8,7 +8,11 @@
 #define PIN_I2C_SDA           8
 #define PIN_I2C_SCL           9
 
-#define PIN_MPU_I2C_SDA       1
+/* MPU6050 normally shares the OLED bus (SDA 8 / SCL 9) — that is the verified wiring.
+ * The pins below are only a FALLBACK dedicated bus, used when no MPU answers on 8/9.
+ * NOTE: GPIO1 is held LOW by this board's hardware (even with nothing attached), so it
+ * cannot be used as SDA here. 7/2 are an unverified alternative. */
+#define PIN_MPU_I2C_SDA       7
 #define PIN_MPU_I2C_SCL       2
 
 #define PIN_I2S_MIC_WS        4

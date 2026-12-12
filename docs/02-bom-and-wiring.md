@@ -20,7 +20,7 @@ Speaker **belum bunyi** sampai MAX98357 datang.
 | Modul | Signal | GPIO | Catatan board |
 |-------|--------|------|---------------|
 | OLED | SDA / SCL | **8 / 9** | kanan, bawah (I2C0) |
-| MPU6050 | SDA / SCL | **1 / 2** | kiri, atas (I2C1 terpisah) |
+| MPU6050 | SDA / SCL | **8 / 9** | kanan, bawah (satu bus dengan OLED; GPIO1 di board ini tertahan low, jangan dipakai) |
 | INMP441 | WS / SCK / SD | **4 / 5 / 6** | kiri |
 | MAX98357 | BCLK / LRC / DIN | **10 / 11 / 12** | kanan (bukan 15–17) |
 | TTP223 | OUT | **13** | kanan (bukan 18) |
@@ -50,11 +50,12 @@ Speaker **belum bunyi** sampai MAX98357 datang.
 | Speaker | kabel 1 / 2 | SPK+ / SPK- (bukan GND) |
 | MPU6050 | VCC | **3V3** |
 | MPU6050 | GND | GND |
-| MPU6050 | SDA | GPIO **1** (I2C1 terpisah) |
-| MPU6050 | SCL | GPIO **2** (I2C1 terpisah) |
+| MPU6050 | SDA | GPIO **8** (sama dengan OLED SDA) |
+| MPU6050 | SCL | GPIO **9** (sama dengan OLED SCL) |
 | MPU6050 | AD0 | GND (alamat 0x68) |
 
-Verifikasi serial setelah flash: `MPU6050 OK @0x68` dan `I2S ready`.
+Verifikasi serial setelah flash: `MPU OK @0x68` dan `I2S ready`.
+Modul "MPU6050" murah sering sebenarnya MPU6500 (`WHO_AM_I=0x70`); itu normal dan didukung.
 Tes cepat: miringkan robot (pupil ikut), kocok (dizzy lalu angry); suara keluar saat sesi listening.
 
 ![Wiring penuh — chart GPIO pasti](images/wiring-full-complete.jpg)
@@ -87,8 +88,8 @@ Tes cepat: miringkan robot (pupil ikut), kocok (dizzy lalu angry); suara keluar 
 |----------|------|
 | I2C0 SDA (OLED) | 8 |
 | I2C0 SCL (OLED) | 9 |
-| I2C1 SDA (MPU6050) | 1 |
-| I2C1 SCL (MPU6050) | 2 |
+| MPU6050 SDA (satu bus dengan OLED) | 8 |
+| MPU6050 SCL (satu bus dengan OLED) | 9 |
 | I2S Mic WS (LRCL) | 4 |
 | I2S Mic SCK (BCLK) | 5 |
 | I2S Mic SD (DOUT) | 6 |

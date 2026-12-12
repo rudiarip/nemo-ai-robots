@@ -1,3 +1,4 @@
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -325,7 +326,11 @@ static void app_loop(void *arg)
         if ((rx == RX_IDLE || rx == RX_SAD) && mpu_ok()) {
             float pitch = 0, roll = 0;
             mpu_get_tilt(&pitch, &roll);
-            oled_set_pupil(roll / 5.0f, pitch / 5.0f);
+            /* 2.5 deg dead zone so a robot resting on the desk keeps its pupils still */
+            const float dz = 2.5f;
+            float roll_d = fabsf(roll) < dz ? 0.0f : (roll > 0 ? roll - dz : roll + dz);
+            float pitch_d = fabsf(pitch) < dz ? 0.0f : (pitch > 0 ? pitch - dz : pitch + dz);
+            oled_set_pupil(roll_d / 5.0f, pitch_d / 5.0f);
         }
 
         /* shake → dizzy → angry (highest priority) */

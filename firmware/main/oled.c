@@ -37,6 +37,7 @@ static bool s_talking;
 static int s_zzz_phase;
 static float s_pupil_x; /* -12..12 px */
 static float s_pupil_y; /* -10..10 px */
+static float s_pupil_tx, s_pupil_ty; /* target the visible pupil glides toward */
 
 static esp_err_t oled_cmd(uint8_t cmd)
 {
@@ -263,8 +264,8 @@ static void draw_round_eye(int ix, int iy, int iw, int ih, float pupil_x, float 
     if (ph < 8) {
         ph = 8;
     }
-    int px = cx + (int)pupil_x - pw / 2;
-    int py = cy + (int)pupil_y - ph / 2;
+    int px = cx + (int)lroundf(pupil_x) - pw / 2; /* round, don't truncate (no 1 px flicker) */
+    int py = cy + (int)lroundf(pupil_y) - ph / 2;
     if (px < ix + 2) {
         px = ix + 2;
     }
@@ -1060,10 +1061,24 @@ void oled_set_pupil(float x, float y)
     if (y > 10) {
         y = 10;
     }
-    if (fabsf(x - s_pupil_x) > 0.4f || fabsf(y - s_pupil_y) > 0.4f) {
-        s_pupil_x = x;
-        s_pupil_y = y;
-        s_dirty = true;
+    /* Only set the TARGET; oled_tick() glides the visible pupil toward it. */
+    s_pupil_tx = x;
+    s_pupil_ty = y;
+}
+
+/* Ease the visible pupil toward its target (call once per frame). */
+static void pupil_ease(void)
+{
+    float ex = s_pupil_tx - s_pupil_x;
+    float ey = s_pupil_ty - s_pupil_y;
+    if (fabsf(ex) < 0.05f && fabsf(ey) < 0.05f) {
+        return;
+    }
+    long old_x = lroundf(s_pupil_x * 0.7f), old_y = lroundf(s_pupil_y * 0.7f);
+    s_pupil_x += ex * 0.3f;
+    s_pupil_y += ey * 0.3f;
+    if (lroundf(s_pupil_x * 0.7f) != old_x || lroundf(s_pupil_y * 0.7f) != old_y) {
+        s_dirty = true; /* redraw only when the drawn pixel position actually changes */
     }
 }
 
@@ -1087,6 +1102,7 @@ void oled_tick(void)
     }
 
     int64_t now = esp_timer_get_time();
+    pupil_ease();
     bool sleepy = strcmp(s_emotion, "sleepy") == 0;
     bool dizzy = strcmp(s_emotion, "dizzy") == 0;
     bool love = strcmp(s_emotion, "love") == 0;

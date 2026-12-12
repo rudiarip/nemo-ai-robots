@@ -24,8 +24,8 @@ Ubah di `firmware/main/pins.h` bila silkscreen beda.
 |--------|------|-----|------------|
 | OLED SDA | 8 | I2C0 | kanan |
 | OLED SCL | 9 | I2C0 | kanan |
-| MPU6050 SDA | 1 | I2C1 | kiri |
-| MPU6050 SCL | 2 | I2C1 | kiri |
+| MPU6050 SDA | 8 | I2C0 (bersama OLED) | kanan |
+| MPU6050 SCL | 9 | I2C0 (bersama OLED) | kanan |
 | INMP441 WS | 4 | I2S RX | kiri |
 | INMP441 SCK | 5 | I2S RX | kiri |
 | INMP441 SD | 6 | I2S RX | kiri |

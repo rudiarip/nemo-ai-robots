@@ -27,7 +27,8 @@ const (
 )
 
 const liveSystemPrompt = "Kamu adalah Nemo, robot teman meja yang ramah dan ceria. " +
-	"Jawab singkat (1-2 kalimat), natural, dalam bahasa yang dipakai pengguna (default Bahasa Indonesia). " +
+	"Jawab sangat singkat (1 kalimat, maksimal 2), natural, dalam bahasa yang dipakai pengguna (default Bahasa Indonesia). " +
+	"Mulai bicara segera setelah pengguna selesai — jangan diam atau berpikir keras. " +
 	"Setiap kali menjawab, panggil fungsi set_emotion sesuai suasana jawabanmu " +
 	"(happy, sad, surprised, sleepy, angry, love, suspicious, dizzy). " +
 	"Jika pengguna bertanya cuaca, panggil get_weather lalu jelaskan hasilnya. " +
@@ -306,12 +307,15 @@ func (c *LiveClient) openSessionOpts(ctx context.Context, deviceID, model string
 	if fastVAD {
 		// Reply sooner after the user stops talking: the default waits about a
 		// second of silence before the model starts answering.
+		// Hybrid VAD: keep automatic start-of-speech, but the hub also sends
+		// audioStreamEnd after local silence so we do not wait the full server
+		// silence window (~800 ms default). silenceDurationMs is the fallback.
 		inner["realtimeInputConfig"] = map[string]any{
 			"automaticActivityDetection": map[string]any{
 				"startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
 				"endOfSpeechSensitivity":   "END_SENSITIVITY_HIGH",
-				"prefixPaddingMs":          100,
-				"silenceDurationMs":        400,
+				"prefixPaddingMs":          40,
+				"silenceDurationMs":        300,
 			},
 		}
 	}
@@ -487,6 +491,21 @@ func (s *LiveSession) SendAudio(pcm []byte) error {
 				"data":     base64.StdEncoding.EncodeToString(pcm),
 				"mimeType": fmt.Sprintf("audio/pcm;rate=%d", MicSampleRate),
 			},
+		},
+	})
+}
+
+// SendAudioStreamEnd tells Gemini the user finished speaking (hybrid VAD).
+// The server finalizes the turn immediately instead of waiting out silenceDurationMs.
+func (s *LiveSession) SendAudioStreamEnd() error {
+	select {
+	case <-s.done:
+		return errors.New("session closed")
+	default:
+	}
+	return s.writeJSON(map[string]any{
+		"realtimeInput": map[string]any{
+			"audioStreamEnd": true,
 		},
 	})
 }
