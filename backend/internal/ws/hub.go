@@ -70,10 +70,15 @@ type playItem struct {
 type voiceSession struct {
 	gsMu         sync.RWMutex
 	gs           *gemini.LiveSession
-	resumeMu     sync.Mutex
-	resumeHandle string
-	resuming     atomic.Bool
-	reconnects   atomic.Int32
+	resumeMu         sync.Mutex
+	resumeHandle     string
+	resuming         atomic.Bool
+	reconnects       atomic.Int32
+	watchdogTimeouts atomic.Int32
+
+	emoMu              sync.Mutex
+	curEmotion         string
+	emotionSetThisTurn bool
 
 	ch      chan playItem
 	flushCh chan struct{} // signalled by flushPlayback to wake pacer waits
@@ -139,6 +144,26 @@ func (v *voiceSession) getResumeHandle() string {
 	v.resumeMu.Lock()
 	defer v.resumeMu.Unlock()
 	return v.resumeHandle
+}
+
+func (v *voiceSession) recordEmotion(e string) {
+	v.emoMu.Lock()
+	v.curEmotion = e
+	v.emotionSetThisTurn = true
+	v.emoMu.Unlock()
+}
+
+// shouldResetEmotionOnTurnEnd returns true if a non-happy emotion carried over
+// from a previous turn and Gemini did not set a new emotion during this turn.
+func (v *voiceSession) shouldResetEmotionOnTurnEnd() bool {
+	v.emoMu.Lock()
+	defer v.emoMu.Unlock()
+	reset := !v.emotionSetThisTurn && v.curEmotion != "" && v.curEmotion != "happy"
+	if reset {
+		v.curEmotion = "happy"
+	}
+	v.emotionSetThisTurn = false
+	return reset
 }
 
 // noteArrival tracks the gap between consecutive (unmuted) mic packets.
@@ -692,6 +717,7 @@ func (h *Hub) HandleDevice(w http.ResponseWriter, r *http.Request) {
 			h.startVoice(d)
 		case "session_end":
 			d.endVoice()
+			_ = d.writeJSON(map[string]string{"type": "set_emotion", "emotion": "happy"})
 			_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "idle"})
 			_ = d.writeJSON(map[string]string{"type": "session_end_ack"})
 		default:
@@ -853,6 +879,7 @@ func (h *Hub) voiceLocaleAndMemory(deviceID string) ([]string, string) {
 func (h *Hub) buildVoiceHandlers(ctx context.Context, d *deviceConn, vs *voiceSession, owner *atomic.Pointer[gemini.LiveSession]) gemini.SessionHandlers {
 	return gemini.SessionHandlers{
 		OnTranscript: func(input bool, text string) {
+			vs.watchdogTimeouts.Store(0)
 			who := "nemo said"
 			if input {
 				who = "heard"
@@ -867,6 +894,7 @@ func (h *Hub) buildVoiceHandlers(ctx context.Context, d *deviceConn, vs *voiceSe
 		OnTurnComplete: func() {
 			log.Printf("voice %s: turn complete", d.id)
 			vs.reconnects.Store(0)
+			vs.watchdogTimeouts.Store(0)
 			vs.clearAwaitReply()
 			vs.replyPending.Store(false)
 			vs.thinkAnnounced.Store(false)
@@ -879,6 +907,7 @@ func (h *Hub) buildVoiceHandlers(ctx context.Context, d *deviceConn, vs *voiceSe
 		},
 		OnAudio: func(pcm []byte) {
 			vs.reconnects.Store(0)
+			vs.watchdogTimeouts.Store(0)
 			vs.outBytes.Add(int64(len(pcm)))
 			vs.prevOK.Store(false) // mic gaps while Nemo speaks are not network issues
 			vs.clearAwaitReply()
@@ -970,6 +999,7 @@ func (h *Hub) finishVoiceClose(d *deviceConn, vs *voiceSession, err error) {
 		log.Printf("device %s gemini live closed: %v", d.id, err)
 		_ = d.writeJSON(map[string]string{"type": "error", "message": "gemini: " + err.Error()})
 	}
+	_ = d.writeJSON(map[string]string{"type": "set_emotion", "emotion": "happy"})
 	_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "idle"})
 	_ = d.writeJSON(map[string]string{"type": "session_end_ack"})
 }
@@ -1008,7 +1038,12 @@ func (h *Hub) reconnectVoice(ctx context.Context, d *deviceConn, vs *voiceSessio
 		return
 	}
 	newOwner.Store(nextGS)
+	oldGS := vs.getGS()
 	vs.setGS(nextGS)
+	if oldGS != nil {
+		oldGS.Close()
+	}
+	vs.watchdogTimeouts.Store(0)
 	vs.clearAwaitReply()
 	vs.replyPending.Store(false)
 	vs.thinkAnnounced.Store(false)
@@ -1049,8 +1084,9 @@ func (h *Hub) resumeVoice(ctx context.Context, d *deviceConn, vs *voiceSession) 
 }
 
 // checkAwaitTimeout unblocks a session if Gemini fails to reply after EOS
-// while the ESP32 has mic_tx disabled.
-func (h *Hub) checkAwaitTimeout(d *deviceConn, vs *voiceSession, now time.Time) bool {
+// while the ESP32 has mic_tx disabled. After 2 consecutive timeouts with zero
+// Gemini activity, it assumes a zombie Live session and reconnects cleanly.
+func (h *Hub) checkAwaitTimeout(ctx context.Context, d *deviceConn, vs *voiceSession, now time.Time) bool {
 	until := vs.awaitReplyUntil.Load()
 	if until == 0 || now.UnixNano() < until {
 		return false
@@ -1061,6 +1097,12 @@ func (h *Hub) checkAwaitTimeout(d *deviceConn, vs *voiceSession, now time.Time) 
 	vs.replyPending.Store(false)
 	vs.thinkAnnounced.Store(false)
 	vs.resetVAD()
+	if n := vs.watchdogTimeouts.Add(1); n >= 2 && ctx != nil && ctx.Err() == nil && h.gemini != nil {
+		vs.watchdogTimeouts.Store(0)
+		log.Printf("voice %s: %d consecutive await-reply timeouts (zombie Gemini) -> reconnecting...", d.id, n)
+		go h.reconnectVoice(ctx, d, vs, true)
+		return true
+	}
 	log.Printf("voice %s: await-reply watchdog timeout -> resume mic", d.id)
 	d.setMicTx(true)
 	_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "listening"})
@@ -1075,7 +1117,7 @@ func (h *Hub) runWatchdog(ctx context.Context, d *deviceConn, vs *voiceSession) 
 		case <-ctx.Done():
 			return
 		case now := <-t.C:
-			h.checkAwaitTimeout(d, vs, now)
+			h.checkAwaitTimeout(ctx, d, vs, now)
 		}
 	}
 }
@@ -1167,6 +1209,9 @@ func (h *Hub) runPacer(ctx context.Context, d *deviceConn, vs *voiceSession) {
 			return
 		}
 		vs.speakAnnounced.Store(false)
+		if vs.shouldResetEmotionOnTurnEnd() {
+			_ = d.writeJSON(map[string]string{"type": "set_emotion", "emotion": "happy"})
+		}
 		_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "settle"})
 		// Re-open uplink after reply; ESP still blocks while play queue drains.
 		d.setMicTx(true)
@@ -1278,6 +1323,9 @@ func (h *Hub) handleTool(d *deviceConn, name string, args map[string]any) map[st
 		}
 		if !validEmotions[e] {
 			return map[string]any{"ok": false, "error": "invalid emotion"}
+		}
+		if vs := d.session(); vs != nil {
+			vs.recordEmotion(e)
 		}
 		_ = d.writeJSON(map[string]string{"type": "set_emotion", "emotion": e})
 		return map[string]any{"ok": true, "emotion": e}

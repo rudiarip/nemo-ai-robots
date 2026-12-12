@@ -1,6 +1,7 @@
 package ws
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -297,7 +298,7 @@ func TestHubWatchdogUnblocksStuckThinking(t *testing.T) {
 	vs.thinkAnnounced.Store(true)
 	vs.awaitReplyUntil.Store(time.Now().Add(-time.Second).UnixNano())
 
-	if !hub.checkAwaitTimeout(d, vs, time.Now()) {
+	if !hub.checkAwaitTimeout(context.Background(), d, vs, time.Now()) {
 		t.Fatal("watchdog should have triggered")
 	}
 
@@ -420,5 +421,22 @@ func TestHubAutoReconnectOn1011AndBlocksSleepy(t *testing.T) {
 	}
 	if !sawHappy || !sawMicTrue {
 		t.Fatalf("expected happy emotion + mic_tx=true after reconnect, happy=%v mic=%v", sawHappy, sawMicTrue)
+	}
+}
+
+func TestEmotionAutoResetPerTurn(t *testing.T) {
+	v := &voiceSession{}
+	v.recordEmotion("sad")
+	// Turn 1 (where sad was set): should NOT reset yet.
+	if v.shouldResetEmotionOnTurnEnd() {
+		t.Fatal("should keep sad at end of the turn where it was set")
+	}
+	// Turn 2 (no new set_emotion called): should auto-reset to happy.
+	if !v.shouldResetEmotionOnTurnEnd() {
+		t.Fatal("should auto-reset sad to happy on next turn without set_emotion")
+	}
+	// Turn 3 (already happy): should not redundantly reset.
+	if v.shouldResetEmotionOnTurnEnd() {
+		t.Fatal("already happy should not trigger reset")
 	}
 }
