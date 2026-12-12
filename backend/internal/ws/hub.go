@@ -640,6 +640,8 @@ func (h *Hub) forwardMic(d *deviceConn, vs *voiceSession, pcm []byte) {
 	nowAwait := vs.awaitReplyUntil.Load() != 0
 	// Tell the ESP to stop mic uplink while we await — otherwise noise TX fights
 	// speaker downlink and transport_poll_write kills the websocket.
+	// After EOS: stop ESP mic uplink so noise does not fight the reply downlink.
+	// Re-enable on barge-in (await cleared) so continued speech still flows.
 	if !wasAwait && nowAwait {
 		d.setMicTx(false)
 		if vs.thinkAnnounced.CompareAndSwap(false, true) {
