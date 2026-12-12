@@ -887,7 +887,9 @@ static esp_err_t oled_flush(void)
         memcpy(buf + 1, &s_fb[page * 128], 128);
         esp_err_t err = board_i2c_write(s_dev, buf, sizeof(buf));
         if (err != ESP_OK) {
-            return err;
+            ESP_LOGW(TAG, "flush page %d: %s — recovering I2C", page, esp_err_to_name(err));
+            board_i2c_bus_recover();
+            return err; /* keep s_dirty so we retry later; don't hammer a stuck bus */
         }
     }
     return ESP_OK;
@@ -903,8 +905,9 @@ static void oled_render(void)
     } else {
         draw_emotion_face(s_emotion, s_blinking);
     }
-    oled_flush();
-    s_dirty = false;
+    if (oled_flush() == ESP_OK) {
+        s_dirty = false;
+    }
 }
 
 static void schedule_next_blink(int64_t now)
@@ -1302,10 +1305,12 @@ void oled_tick(void)
         s_dirty = true;
     }
 
-    if (dizzy || love || sad || happy || s_voice != OLED_VOICE_OFF ||
-        now < s_anticipate_until_us) {
-        s_dirty = true; /* spin / hearts / tears / sparkles / voice chrome */
+    /* Animated faces need refresh, but NOT every 50ms tick — full SSD1306 flush
+     * on a shared I2C bus was causing hardware timeouts. Cap via next_face_us below. */
+    if (dizzy || love || sad || s_voice != OLED_VOICE_OFF || now < s_anticipate_until_us) {
+        s_dirty = true;
     }
+    (void)happy;
 
     if (now >= s_next_mouth_us) {
         if (sleepy) {
@@ -1360,8 +1365,11 @@ void oled_tick(void)
         }
     }
 
-    if (s_dirty) {
+    /* ~12 fps max for face I2C traffic (was effectively 20 fps full-frame). */
+    static int64_t next_face_us;
+    if (s_dirty && now >= next_face_us) {
         oled_render();
+        next_face_us = now + 80000;
     }
 }
 

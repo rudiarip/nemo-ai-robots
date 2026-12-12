@@ -20,3 +20,5 @@ esp_err_t board_i2c_mpu_add_device(uint8_t addr_7bit, i2c_master_dev_handle_t *d
 esp_err_t board_i2c_write(i2c_master_dev_handle_t dev, const uint8_t *data, size_t len);
 esp_err_t board_i2c_write_read(i2c_master_dev_handle_t dev, const uint8_t *w, size_t wlen,
                                uint8_t *r, size_t rlen);
+/* Clock out a stuck shared OLED/MPU bus (SDA held low after a timeout). */
+void board_i2c_bus_recover(void);

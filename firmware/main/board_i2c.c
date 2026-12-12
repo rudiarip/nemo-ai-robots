@@ -57,7 +57,8 @@ esp_err_t board_i2c_add_device(uint8_t addr_7bit, i2c_master_dev_handle_t *dev_o
     i2c_device_config_t dev_cfg = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
         .device_address = addr_7bit,
-        .scl_speed_hz = 400000,
+        /* 100 kHz is more tolerant of shared OLED+MPU wiring than 400 kHz. */
+        .scl_speed_hz = 100000,
     };
     return i2c_master_bus_add_device(s_bus, &dev_cfg, dev_out);
 }
@@ -181,11 +182,26 @@ esp_err_t board_i2c_mpu_add_device(uint8_t addr_7bit, i2c_master_dev_handle_t *d
 
 esp_err_t board_i2c_write(i2c_master_dev_handle_t dev, const uint8_t *data, size_t len)
 {
-    return i2c_master_transmit(dev, data, len, 100);
+    return i2c_master_transmit(dev, data, len, 80);
 }
 
 esp_err_t board_i2c_write_read(i2c_master_dev_handle_t dev, const uint8_t *w, size_t wlen,
                                uint8_t *r, size_t rlen)
 {
-    return i2c_master_transmit_receive(dev, w, wlen, r, rlen, 100);
+    return i2c_master_transmit_receive(dev, w, wlen, r, rlen, 80);
+}
+
+void board_i2c_bus_recover(void)
+{
+    if (!s_ready || !s_bus) {
+        return;
+    }
+    /* Prefer driver reset — don't steal pins from the I2C peripheral via bitbang. */
+    esp_err_t err = i2c_master_bus_reset(s_bus);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "shared I2C bus reset OK");
+    } else {
+        ESP_LOGW(TAG, "shared I2C bus reset: %s", esp_err_to_name(err));
+    }
+    vTaskDelay(pdMS_TO_TICKS(5));
 }
