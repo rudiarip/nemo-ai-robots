@@ -1,0 +1,165 @@
+#include "ws_client_v2.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include "audio_i2s_v2.h"
+#include "cJSON.h"
+#include "esp_event.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_websocket_client.h"
+#include "esp_wifi.h"
+#include "nemo_v2_config.h"
+
+static const char *TAG = "ws_v2";
+static esp_websocket_client_handle_t s_client;
+static bool s_connected = false;
+static bool s_authed = false;
+static ws_v2_callbacks_t s_cbs;
+
+static void send_json_str(const char *payload)
+{
+    if (!s_client || !s_connected || !payload) return;
+    esp_websocket_client_send_text(s_client, payload, strlen(payload), pdMS_TO_TICKS(500));
+}
+
+static void handle_text_msg(const char *data, int len)
+{
+    cJSON *root = cJSON_ParseWithLength(data, len);
+    if (!root) return;
+    const cJSON *t = cJSON_GetObjectItem(root, "type");
+    if (!cJSON_IsString(t) || !t->valuestring) {
+        cJSON_Delete(root);
+        return;
+    }
+    const char *typ = t->valuestring;
+
+    if (strcmp(typ, "auth_ok") == 0) {
+        s_authed = true;
+        ESP_LOGI(TAG, "Authenticated with backend (v2)");
+    } else if (strcmp(typ, "set_emotion") == 0) {
+        const cJSON *e = cJSON_GetObjectItem(root, "emotion");
+        if (cJSON_IsString(e) && s_cbs.on_emotion) s_cbs.on_emotion(e->valuestring);
+    } else if (strcmp(typ, "set_display_mode") == 0) {
+        const cJSON *m = cJSON_GetObjectItem(root, "mode");
+        if (cJSON_IsString(m) && s_cbs.on_display_mode) s_cbs.on_display_mode(m->valuestring);
+    } else if (strcmp(typ, "voice_state") == 0) {
+        const cJSON *s = cJSON_GetObjectItem(root, "state");
+        if (cJSON_IsString(s) && s_cbs.on_voice_state) s_cbs.on_voice_state(s->valuestring);
+    } else if (strcmp(typ, "mic_tx") == 0) {
+        const cJSON *en = cJSON_GetObjectItem(root, "enable");
+        if (cJSON_IsBool(en)) audio_v2_set_capture_enabled(cJSON_IsTrue(en));
+    } else if (strcmp(typ, "audio_flush") == 0) {
+        audio_v2_flush();
+    } else if (strcmp(typ, "motor") == 0) {
+        const cJSON *a = cJSON_GetObjectItem(root, "action");
+        const cJSON *sp = cJSON_GetObjectItem(root, "speed");
+        const cJSON *dur = cJSON_GetObjectItem(root, "duration_ms");
+        if (cJSON_IsString(a) && s_cbs.on_motor) {
+            s_cbs.on_motor(a->valuestring,
+                           cJSON_IsNumber(sp) ? sp->valueint : 0,
+                           cJSON_IsNumber(dur) ? dur->valueint : 0);
+        }
+    } else if (strcmp(typ, "session_end_ack") == 0) {
+        const cJSON *mode = cJSON_GetObjectItem(root, "mode");
+        audio_v2_set_capture_enabled(false);
+        if (s_cbs.on_session_end) {
+            s_cbs.on_session_end(cJSON_IsString(mode) ? mode->valuestring : "idle");
+        }
+    } else if (strcmp(typ, "weather") == 0) {
+        const cJSON *temp = cJSON_GetObjectItem(root, "temp");
+        const cJSON *desc = cJSON_GetObjectItem(root, "desc");
+        const cJSON *wind = cJSON_GetObjectItem(root, "wind");
+        if (s_cbs.on_weather) {
+            s_cbs.on_weather(cJSON_IsNumber(temp) ? (float)temp->valuedouble : 0.0f,
+                             cJSON_IsString(desc) ? desc->valuestring : "",
+                             cJSON_IsNumber(wind) ? (float)wind->valuedouble : 0.0f);
+        }
+    }
+    cJSON_Delete(root);
+}
+
+static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg;
+    (void)base;
+    esp_websocket_event_data_t *ev = (esp_websocket_event_data_t *)data;
+    switch (id) {
+    case WEBSOCKET_EVENT_CONNECTED: {
+        s_connected = true;
+        s_authed = false;
+        char auth_buf[160];
+        snprintf(auth_buf, sizeof(auth_buf), "{\"type\":\"auth\",\"token\":\"%s\"}", NEMO_DEVICE_TOKEN);
+        send_json_str(auth_buf);
+        ESP_LOGI(TAG, "WS connected, auth sent");
+        break;
+    }
+    case WEBSOCKET_EVENT_DISCONNECTED:
+        s_connected = false;
+        s_authed = false;
+        audio_v2_set_capture_enabled(false);
+        break;
+    case WEBSOCKET_EVENT_DATA:
+        if (ev->op_code == 0x2 && ev->data_ptr && ev->data_len > 0) {
+            audio_v2_play_pcm((const uint8_t *)ev->data_ptr, (size_t)ev->data_len);
+        } else if (ev->op_code == 0x1 && ev->data_ptr && ev->data_len > 0) {
+            handle_text_msg(ev->data_ptr, ev->data_len);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static void wifi_init_sta(void)
+{
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    esp_netif_create_default_wifi_sta();
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+    wifi_config_t wifi_cfg = {0};
+    strncpy((char *)wifi_cfg.sta.ssid, NEMO_WIFI_SSID, sizeof(wifi_cfg.sta.ssid) - 1);
+    strncpy((char *)wifi_cfg.sta.password, NEMO_WIFI_PASS, sizeof(wifi_cfg.sta.password) - 1);
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
+    ESP_ERROR_CHECK(esp_wifi_start());
+    ESP_ERROR_CHECK(esp_wifi_connect());
+    ESP_LOGI(TAG, "Wi-Fi connecting to %s...", NEMO_WIFI_SSID);
+}
+
+void ws_v2_init(const ws_v2_callbacks_t *cbs)
+{
+    if (cbs) s_cbs = *cbs;
+    wifi_init_sta();
+
+    esp_websocket_client_config_t ws_cfg = {
+        .uri = NEMO_SERVER_URL,
+        .buffer_size = 4096,
+        .reconnect_timeout_ms = 5000,
+    };
+    s_client = esp_websocket_client_init(&ws_cfg);
+    esp_websocket_register_events(s_client, WEBSOCKET_EVENT_ANY, ws_event_handler, NULL);
+    esp_websocket_client_start(s_client);
+}
+
+bool ws_v2_connected(void) { return s_connected && s_authed; }
+
+void ws_v2_send_session_start(void) { send_json_str("{\"type\":\"session_start\"}"); }
+void ws_v2_send_session_end(void) { send_json_str("{\"type\":\"session_end\"}"); }
+
+void ws_v2_send_wake_check(const char *phrase, bool matched)
+{
+    char buf[160];
+    snprintf(buf, sizeof(buf), "{\"type\":\"wake_check\",\"phrase\":\"%s\",\"matched\":%s}",
+             phrase ? phrase : "halo nemo", matched ? "true" : "false");
+    send_json_str(buf);
+}
+
+void ws_v2_send_audio(const int16_t *pcm, size_t samples)
+{
+    if (!s_client || !s_connected || !s_authed || !pcm || samples == 0) return;
+    esp_websocket_client_send_bin(s_client, (const char *)pcm, samples * sizeof(int16_t), pdMS_TO_TICKS(100));
+}

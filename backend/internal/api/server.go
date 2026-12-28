@@ -165,7 +165,9 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateDevice(w http.ResponseWriter, r *http.Request) {
         var body struct {
-                Name string `json:"name"`
+                Name         string                 `json:"name"`
+                DeviceType   string                 `json:"device_type"`
+                Capabilities *db.DeviceCapabilities `json:"capabilities"`
         }
         if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Name == "" {
                 writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name required"})
@@ -177,7 +179,7 @@ func (s *Server) handleCreateDevice(w http.ResponseWriter, r *http.Request) {
                 return
         }
         id := uuid.NewString()
-        d, err := s.Store.CreateDeviceWithID(id, body.Name, token)
+        d, err := s.Store.CreateDeviceWithOptions(id, body.Name, token, body.DeviceType, body.Capabilities)
         if err != nil {
                 writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
                 return

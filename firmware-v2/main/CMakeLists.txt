@@ -1,0 +1,24 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "motor_controller.c"
+        "display_tft.c"
+        "touch_v2.c"
+        "audio_i2s_v2.c"
+        "ws_client_v2.c"
+    INCLUDE_DIRS "."
+    REQUIRES
+        nvs_flash
+        esp_wifi
+        esp_event
+        esp_netif
+        lwip
+        esp-tls
+        esp_driver_gpio
+        esp_driver_ledc
+        esp_driver_spi
+        esp_driver_i2s
+        esp_lcd
+        esp_timer
+        freertos
+)

@@ -24,6 +24,8 @@ const (
 	MicSampleRate = 16000
 	// SpeakerSampleRate is what Gemini Live returns (PCM16 mono).
 	SpeakerSampleRate = 24000
+	// SpeakerOutRate is the global PCM16 mono rate sent to robots (v1 & v2).
+	SpeakerOutRate = 16000
 )
 
 const liveSystemPrompt = "Kamu adalah Nemo, robot teman meja yang hangat dan terasa hidup. " +
@@ -37,6 +39,8 @@ const liveSystemPrompt = "Kamu adalah Nemo, robot teman meja yang hangat dan ter
 	"Jika pengguna sebut nama/preferensi/fakta penting, panggil remember_fact. " +
 	"Jika ditanya cuaca, panggil get_weather lalu jawab singkat. " +
 	"Jika diminta ganti ekspresi, panggil set_emotion saja. " +
+	"Jika robot beroda diminta bergerak/berjoget/menengok, panggil move_robot dengan aksi yang sesuai. " +
+	"Jika pengguna berpamitan (mis. 'Dadah Nemo', 'Sampai jumpa', 'Udahan ya', atau 'Tidur Nemo'), ucapkan salam perpisahan singkat lalu panggil end_session (mode 'sleep' untuk Tidur Nemo, selain itu 'idle'). " +
 	"Salam dan obrolan harus sesuai waktu lokal di system instruction — jangan salah periode hari."
 
 // SessionHandlers receives events from a live Gemini session.
@@ -185,7 +189,7 @@ func (c *LiveClient) liveURL() string {
 
 func isNonBlockingTool(name string) bool {
 	switch name {
-	case "set_emotion", "remember_fact", "set_display_mode":
+	case "set_emotion", "remember_fact", "set_display_mode", "move_robot":
 		return true
 	default:
 		return false
@@ -238,6 +242,46 @@ func toolDeclarations(nonBlocking bool) []map[string]any {
 					},
 				},
 				"required": []string{"mode"},
+			},
+		},
+		{
+			"name":        "move_robot",
+			"description": "Gerakkan motor robot Nemo v2.0 (hanya efektif pada device beroda).",
+			"parameters": map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"action": map[string]any{
+						"type": "STRING",
+						"enum": []string{
+							"stop", "forward", "backward", "turn_left", "turn_right", "spin_left", "spin_right", "wiggle",
+							"greeting_roll", "look_around", "curious_peek", "happy_dance", "excited_hop",
+							"shy_retreat", "surprised_jolt", "shiver", "sleepy_sway", "nod_yes", "shake_no",
+						},
+					},
+					"speed": map[string]any{
+						"type":        "INTEGER",
+						"description": "Kecepatan PWM 0-255 (opsional, default 180).",
+					},
+					"duration_ms": map[string]any{
+						"type":        "INTEGER",
+						"description": "Durasi gerakan dalam ms (opsional, default 600).",
+					},
+				},
+				"required": []string{"action"},
+			},
+		},
+		{
+			"name":        "end_session",
+			"description": "Akhiri sesi percakapan saat pengguna berpamitan ('Dadah Nemo' atau 'Tidur Nemo').",
+			"parameters": map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"mode": map[string]any{
+						"type":        "STRING",
+						"enum":        []string{"idle", "sleep"},
+						"description": "Gunakan 'sleep' untuk Tidur Nemo, atau 'idle' untuk Dadah Nemo.",
+					},
+				},
 			},
 		},
 	}

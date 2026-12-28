@@ -25,14 +25,65 @@ type persist struct {
         Settings map[string]string   `json:"settings"`
 }
 
+// DeviceCapabilities describes optional hardware features per robot.
+// When omitted on legacy v1.0 devices, defaults apply (imu=true, motors=false, speaker_hz=16000).
+type DeviceCapabilities struct {
+        IMU       bool   `json:"imu"`
+        Motors    bool   `json:"motors"`
+        Display   string `json:"display,omitempty"`
+        SpeakerHz int    `json:"speaker_hz,omitempty"`
+}
+
 type Device struct {
-        ID        string     `json:"id"`
-        Name      string     `json:"name"`
-        Token     string     `json:"token"`
-        Online    bool       `json:"online"`
-        LastSeen  *time.Time `json:"last_seen,omitempty"`
-        CreatedAt time.Time  `json:"created_at"`
-        Memory    []string   `json:"memory,omitempty"` // short facts Nemo remembers (max 8)
+        ID           string              `json:"id"`
+        Name         string              `json:"name"`
+        Token        string              `json:"token"`
+        DeviceType   string              `json:"device_type,omitempty"` // "v1" (default) or "v2"
+        Capabilities *DeviceCapabilities `json:"capabilities,omitempty"`
+        Online       bool                `json:"online"`
+        LastSeen     *time.Time          `json:"last_seen,omitempty"`
+        CreatedAt    time.Time           `json:"created_at"`
+        Memory       []string            `json:"memory,omitempty"` // short facts Nemo remembers (max 8)
+}
+
+// EffectiveDeviceType returns "v2" or defaults to "v1" for legacy records.
+func (d Device) EffectiveDeviceType() string {
+        if strings.EqualFold(strings.TrimSpace(d.DeviceType), "v2") {
+                return "v2"
+        }
+        return "v1"
+}
+
+// EffectiveCapabilities fills safe defaults when Capabilities is nil.
+func (d Device) EffectiveCapabilities() DeviceCapabilities {
+        if d.Capabilities != nil {
+                c := *d.Capabilities
+                if c.SpeakerHz <= 0 {
+                        c.SpeakerHz = 16000
+                }
+                if c.Display == "" {
+                        if d.EffectiveDeviceType() == "v2" {
+                                c.Display = "tft_st7789"
+                        } else {
+                                c.Display = "oled_ssd1306"
+                        }
+                }
+                return c
+        }
+        if d.EffectiveDeviceType() == "v2" {
+                return DeviceCapabilities{
+                        IMU:       false,
+                        Motors:    true,
+                        Display:   "tft_st7789",
+                        SpeakerHz: 16000,
+                }
+        }
+        return DeviceCapabilities{
+                IMU:       true,
+                Motors:    false,
+                Display:   "oled_ssd1306",
+                SpeakerHz: 16000,
+        }
 }
 
 const maxDeviceMemory = 8
@@ -101,9 +152,17 @@ func (s *Store) flushLocked() error {
 }
 
 func (s *Store) CreateDeviceWithID(id, name, token string) (Device, error) {
+        return s.CreateDeviceWithOptions(id, name, token, "v1", nil)
+}
+
+func (s *Store) CreateDeviceWithOptions(id, name, token, deviceType string, caps *DeviceCapabilities) (Device, error) {
         s.mu.Lock()
         defer s.mu.Unlock()
-        d := Device{ID: id, Name: name, Token: token, CreatedAt: time.Now().UTC()}
+        dt := strings.ToLower(strings.TrimSpace(deviceType))
+        if dt != "v2" {
+                dt = "v1"
+        }
+        d := Device{ID: id, Name: name, Token: token, DeviceType: dt, Capabilities: caps, CreatedAt: time.Now().UTC()}
         s.data.Devices = append(s.data.Devices, d)
         return d, s.flushLocked()
 }

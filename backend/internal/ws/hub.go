@@ -30,7 +30,7 @@ const (
 	maxVoiceSession = 10 * time.Minute
 	// Firmware holds ~1.0 s play queue with ~120 ms prebuffer. Stay ~320 ms ahead —
 	// enough for LAN jitter without adding a half-second of reply lag.
-	playFrameBytes = 1920 // 40 ms @ 24 kHz PCM16 mono
+	playFrameBytes = 1280 // 40 ms @ 16 kHz PCM16 mono (downsampled from Gemini 24 kHz)
 	playLead       = 320 * time.Millisecond
 	// Mic stays muted briefly after playback so speaker bleed cannot barge-in,
 	// without adding a long dead-zone before the user's next turn.
@@ -79,6 +79,10 @@ type voiceSession struct {
 	emoMu              sync.Mutex
 	curEmotion         string
 	emotionSetThisTurn bool
+
+	// Graceful close armed by end_session tool so farewell speech finishes playing.
+	pendingEndSession atomic.Bool
+	pendingEndMode    atomic.Value // string: "idle" | "sleep"
 
 	ch      chan playItem
 	flushCh chan struct{} // signalled by flushPlayback to wake pacer waits
@@ -478,11 +482,19 @@ func (v *voiceSession) micMuted() bool {
 }
 
 type deviceConn struct {
-	id   string
-	conn *websocket.Conn
-	wmu  sync.Mutex // gorilla allows one concurrent writer
-	mu   sync.Mutex // guards vs
-	vs   *voiceSession
+	id         string
+	deviceType string
+	caps       db.DeviceCapabilities
+	conn       *websocket.Conn
+	wmu        sync.Mutex // gorilla allows one concurrent writer
+	mu         sync.Mutex // guards vs
+	vs         *voiceSession
+}
+
+func (d *deviceConn) stopMotorsIfSupported() {
+	if d.caps.Motors {
+		_ = d.writeJSON(map[string]any{"type": "motor", "action": "stop", "source": "safety"})
+	}
 }
 
 func (d *deviceConn) writeJSON(v any) error {
@@ -660,7 +672,14 @@ func (h *Hub) HandleDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d.id = device.ID
-	_ = d.writeJSON(map[string]string{"type": "auth_ok", "device_id": device.ID})
+	d.deviceType = device.EffectiveDeviceType()
+	d.caps = device.EffectiveCapabilities()
+	_ = d.writeJSON(map[string]any{
+		"type":         "auth_ok",
+		"device_id":    device.ID,
+		"device_type":  d.deviceType,
+		"capabilities": d.caps,
+	})
 
 	h.mu.Lock()
 	if old := h.online[device.ID]; old != nil {
@@ -715,6 +734,12 @@ func (h *Hub) HandleDevice(w http.ResponseWriter, r *http.Request) {
 			go h.pushWeather(d)
 		case "session_start":
 			h.startVoice(d)
+		case "wake_check":
+			phrase, _ := msg["phrase"].(string)
+			log.Printf("device %s wake_check phrase=%q", device.ID, phrase)
+			if matched, _ := msg["matched"].(bool); matched {
+				h.startVoice(d)
+			}
 		case "session_end":
 			d.endVoice()
 			_ = d.writeJSON(map[string]string{"type": "set_emotion", "emotion": "happy"})
@@ -751,6 +776,7 @@ func (h *Hub) flushPlayback(d *deviceConn, vs *voiceSession, reason string) {
 				d.setMicTx(true)
 			}
 			_ = d.writeJSON(map[string]string{"type": "audio_flush"})
+			d.stopMotorsIfSupported()
 			_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "listening"})
 			if n > 0 || reason != "" {
 				log.Printf("voice %s: flush playback (%s, dropped=%d)", d.id, reason, n)
@@ -927,9 +953,10 @@ func (h *Hub) buildVoiceHandlers(ctx context.Context, d *deviceConn, vs *voiceSe
 				d.setMicTx(false)
 				_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "speaking"})
 			}
+			outPCM := downsample24kTo16k(pcm)
 			vs.speakUntil.Store(time.Now().Add(echoTail).UnixNano())
 			select {
-			case vs.ch <- playItem{pcm: pcm}:
+			case vs.ch <- playItem{pcm: outPCM}:
 			case <-ctx.Done():
 			}
 		},
@@ -1209,11 +1236,31 @@ func (h *Hub) runPacer(ctx context.Context, d *deviceConn, vs *voiceSession) {
 			return
 		}
 		vs.speakAnnounced.Store(false)
+		if vs.pendingEndSession.CompareAndSwap(true, false) {
+			mode, _ := vs.pendingEndMode.Load().(string)
+			if mode != "sleep" {
+				mode = "idle"
+			}
+			if d.caps.Motors {
+				if mode == "sleep" {
+					_ = d.writeJSON(map[string]any{"type": "motor", "action": "sleepy_sway"})
+				} else {
+					_ = d.writeJSON(map[string]any{"type": "motor", "action": "shy_retreat"})
+				}
+			}
+			d.setMicTx(false)
+			_ = d.writeJSON(map[string]string{"type": "voice_state", "state": mode})
+			_ = d.writeJSON(map[string]any{"type": "session_end_ack", "mode": mode})
+			log.Printf("voice %s: graceful end_session complete (mode=%s)", d.id, mode)
+			go d.endVoice()
+			return
+		}
 		if vs.shouldResetEmotionOnTurnEnd() {
 			_ = d.writeJSON(map[string]string{"type": "set_emotion", "emotion": "happy"})
 		}
 		_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "settle"})
 		// Re-open uplink after reply; ESP still blocks while play queue drains.
+		d.stopMotorsIfSupported()
 		d.setMicTx(true)
 		_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "listening"})
 		log.Printf("voice %s: playback done -> listening (mic_tx=true)", d.id)
@@ -1269,7 +1316,7 @@ func (h *Hub) runPacer(ctx context.Context, d *deviceConn, vs *voiceSession) {
 					if len(part) == 0 || (chunk == nil && playEnd.IsZero()) {
 						break
 					}
-					playEnd = playEnd.Add(time.Duration(n/2) * time.Second / gemini.SpeakerSampleRate)
+					playEnd = playEnd.Add(time.Duration(n/2) * time.Second / gemini.SpeakerOutRate)
 					vs.speakUntil.Store(playEnd.Add(echoTail).UnixNano())
 					if err := d.writeBinary(part); err != nil {
 						return
@@ -1340,6 +1387,11 @@ func (h *Hub) handleTool(d *deviceConn, name string, args map[string]any) map[st
 			vs.recordEmotion(e)
 		}
 		_ = d.writeJSON(map[string]string{"type": "set_emotion", "emotion": e})
+		if d.caps.Motors {
+			if act, ok := emotionMotionMap[e]; ok {
+				_ = d.writeJSON(map[string]any{"type": "motor", "action": act, "source": "emotion"})
+			}
+		}
 		return map[string]any{"ok": true, "emotion": e}
 
 	case "set_display_mode":
@@ -1370,6 +1422,101 @@ func (h *Hub) handleTool(d *deviceConn, name string, args map[string]any) map[st
 			return map[string]any{"ok": false, "error": err.Error()}
 		}
 		return map[string]any{"ok": true, "stored": len(mem), "memory": mem}
+
+	case "move_robot":
+		action, _ := args["action"].(string)
+		action = strings.ToLower(strings.TrimSpace(action))
+		if !validMotorActions[action] {
+			return map[string]any{"ok": false, "error": "invalid motor action"}
+		}
+		if !d.caps.Motors {
+			return map[string]any{"ok": false, "error": "device has no motors"}
+		}
+		cmd := map[string]any{"type": "motor", "action": action, "source": "tool"}
+		if sp, ok := args["speed"].(float64); ok && sp >= 0 && sp <= 255 {
+			cmd["speed"] = int(sp)
+		}
+		if dur, ok := args["duration_ms"].(float64); ok && dur > 0 && dur <= 5000 {
+			cmd["duration_ms"] = int(dur)
+		}
+		_ = d.writeJSON(cmd)
+		return map[string]any{"ok": true, "action": action}
+
+	case "end_session":
+		mode, _ := args["mode"].(string)
+		mode = strings.ToLower(strings.TrimSpace(mode))
+		if mode != "sleep" {
+			mode = "idle"
+		}
+		if vs := d.session(); vs != nil {
+			vs.pendingEndMode.Store(mode)
+			vs.pendingEndSession.Store(true)
+		}
+		return map[string]any{"ok": true, "mode": mode, "closing": true}
 	}
 	return map[string]any{"ok": false, "error": "unknown tool " + name}
+}
+
+var validMotorActions = map[string]bool{
+	"stop": true, "forward": true, "backward": true, "turn_left": true, "turn_right": true,
+	"spin_left": true, "spin_right": true, "wiggle": true,
+	"greeting_roll": true, "look_around": true, "curious_peek": true, "happy_dance": true,
+	"excited_hop": true, "shy_retreat": true, "surprised_jolt": true, "shiver": true,
+	"sleepy_sway": true, "nod_yes": true, "shake_no": true,
+}
+
+var emotionMotionMap = map[string]string{
+	"happy":      "nod_yes",
+	"laugh":      "happy_dance",
+	"love":       "wiggle",
+	"wink":       "curious_peek",
+	"cool":       "greeting_roll",
+	"surprised":  "surprised_jolt",
+	"scared":     "shy_retreat",
+	"suspicious": "look_around",
+	"angry":      "shake_no",
+	"sad":        "sleepy_sway",
+	"shy":        "shy_retreat",
+	"dizzy":      "spin_right",
+	"cold":       "shiver",
+	"bored":      "look_around",
+}
+
+// downsample24kTo16k converts PCM16 LE mono 24 kHz audio (from Gemini Live) to 16 kHz.
+// Uses exact 3:2 linear interpolation: every 3 input samples produce 2 output samples.
+func downsample24kTo16k(pcm []byte) []byte {
+	inSamples := len(pcm) / 2
+	if inSamples < 3 {
+		return pcm
+	}
+	groups := inSamples / 3
+	out := make([]byte, groups*4)
+	for i := 0; i < groups; i++ {
+		s0 := int32(int16(uint16(pcm[6*i]) | uint16(pcm[6*i+1])<<8))
+		s1 := int32(int16(uint16(pcm[6*i+2]) | uint16(pcm[6*i+3])<<8))
+		s2 := int32(int16(uint16(pcm[6*i+4]) | uint16(pcm[6*i+5])<<8))
+		o0 := s0
+		o1 := (s1 + s2) / 2
+		out[4*i] = byte(uint16(o0))
+		out[4*i+1] = byte(uint16(o0) >> 8)
+		out[4*i+2] = byte(uint16(o1))
+		out[4*i+3] = byte(uint16(o1) >> 8)
+	}
+	return out
+}
+
+// Exported helpers for unit tests under backend/tests.
+const PlayFrameBytes = playFrameBytes
+
+func Downsample24kTo16k(pcm []byte) []byte {
+	return downsample24kTo16k(pcm)
+}
+
+func IsValidMotorAction(action string) bool {
+	return validMotorActions[strings.ToLower(strings.TrimSpace(action))]
+}
+
+func EmotionMotionAction(emotion string) (string, bool) {
+	act, ok := emotionMotionMap[strings.ToLower(strings.TrimSpace(emotion))]
+	return act, ok
 }

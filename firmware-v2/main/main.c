@@ -1,0 +1,201 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "audio_i2s_v2.h"
+#include "display_tft.h"
+#include "esp_log.h"
+#include "esp_random.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "motor_controller.h"
+#include "nemo_v2_config.h"
+#include "nvs_flash.h"
+#include "touch_v2.h"
+#include "ws_client_v2.h"
+
+static const char *TAG = "nemo_v2";
+
+typedef enum {
+    ROBOT_IDLE_AWAKE = 0,
+    ROBOT_SLEEPING,
+    ROBOT_ACTIVE,
+} robot_state_t;
+
+static volatile robot_state_t s_state = ROBOT_IDLE_AWAKE;
+static int s_display_mode = 0; /* 0=face, 1=clock, 2=weather */
+static volatile int64_t s_last_activity_ms = 0;
+static int64_t s_next_idle_move_ms = 0;
+
+static int64_t now_ms(void)
+{
+    return esp_timer_get_time() / 1000;
+}
+
+static void schedule_next_idle_move(int64_t now)
+{
+    uint32_t span = NEMO_IDLE_RANDOM_MAX_MS - NEMO_IDLE_RANDOM_MIN_MS;
+    s_next_idle_move_ms = now + NEMO_IDLE_RANDOM_MIN_MS + (esp_random() % span);
+}
+
+static void cycle_display_mode(void)
+{
+    s_display_mode = (s_display_mode + 1) % 3;
+    const char *modes[3] = {"face", "clock", "weather"};
+    display_tft_set_mode(modes[s_display_mode]);
+}
+
+/* --- WebSocket Callbacks --- */
+static void on_ws_emotion(const char *emotion)
+{
+    s_last_activity_ms = now_ms();
+    display_tft_set_emotion(emotion);
+}
+
+static void on_ws_display_mode(const char *mode)
+{
+    s_last_activity_ms = now_ms();
+    display_tft_set_mode(mode);
+}
+
+static void on_ws_voice_state(const char *state)
+{
+    s_last_activity_ms = now_ms();
+    display_tft_set_voice_state(state);
+    if (state && strcmp(state, "listening") == 0) {
+        s_state = ROBOT_ACTIVE;
+        motor_stop();
+    } else if (state && strcmp(state, "sleep") == 0) {
+        s_state = ROBOT_SLEEPING;
+        motor_stop();
+        display_tft_set_sleeping(true);
+    }
+}
+
+static void on_ws_motor(const char *action, int speed, int duration_ms)
+{
+    s_last_activity_ms = now_ms();
+    motor_play_action(action, speed, duration_ms);
+}
+
+static void on_ws_session_end(const char *mode)
+{
+    s_last_activity_ms = now_ms();
+    if (mode && strcmp(mode, "sleep") == 0) {
+        s_state = ROBOT_SLEEPING;
+        motor_stop();
+        display_tft_set_sleeping(true);
+    } else {
+        s_state = ROBOT_IDLE_AWAKE;
+        display_tft_set_sleeping(false);
+        display_tft_set_emotion("happy");
+        schedule_next_idle_move(s_last_activity_ms);
+    }
+}
+
+static void on_ws_weather(float temp_c, const char *desc, float wind_kmh)
+{
+    display_tft_set_weather(temp_c, desc, wind_kmh);
+}
+
+/* --- Mic Task: streaming audio 16 kHz saat ACTIVE & VAD energi sederhana saat standby --- */
+static void mic_task(void *arg)
+{
+    (void)arg;
+    int16_t buf[640]; /* 40 ms @ 16 kHz */
+    while (1) {
+        int n = audio_v2_read_mic(buf, 640);
+        if (n <= 0) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        if (s_state == ROBOT_ACTIVE && audio_v2_capture_enabled() && !audio_v2_playback_active()) {
+            ws_v2_send_audio(buf, (size_t)n);
+        }
+    }
+}
+
+void app_main(void)
+{
+    ESP_ERROR_CHECK(nvs_flash_init());
+    ESP_LOGI(TAG, "Starting Nemo v2.0 (Wheeled AI Desk Robot)...");
+
+    motor_init();
+    display_tft_init();
+    touch_v2_init();
+    audio_v2_init();
+
+    ws_v2_callbacks_t cbs = {
+        .on_emotion = on_ws_emotion,
+        .on_display_mode = on_ws_display_mode,
+        .on_voice_state = on_ws_voice_state,
+        .on_motor = on_ws_motor,
+        .on_session_end = on_ws_session_end,
+        .on_weather = on_ws_weather,
+    };
+    ws_v2_init(&cbs);
+    xTaskCreate(mic_task, "mic_v2", 4096, NULL, 5, NULL);
+
+    int64_t t0 = now_ms();
+    s_last_activity_ms = t0;
+    schedule_next_idle_move(t0);
+    display_tft_set_emotion("happy");
+    motor_play_action("greeting_roll", 0, 0);
+
+    const char *idle_actions[] = {"look_around", "wiggle", "nod_yes", "curious_peek", "sleepy_sway"};
+
+    while (1) {
+        touch_evt_t evt = touch_v2_poll();
+        int64_t now = now_ms();
+
+        if (evt == TOUCH_EVT_SINGLE_TAP) {
+            s_last_activity_ms = now;
+            if (s_state == ROBOT_SLEEPING) {
+                s_state = ROBOT_IDLE_AWAKE;
+                display_tft_set_sleeping(false);
+                display_tft_set_emotion("surprised");
+                motor_play_action("greeting_roll", 0, 0);
+                display_tft_set_emotion("happy");
+                schedule_next_idle_move(now);
+            } else if (s_state == ROBOT_ACTIVE) {
+                motor_stop();
+                display_tft_set_emotion("shy");
+            } else {
+                display_tft_set_emotion("love");
+                motor_play_action("wiggle", 0, 0);
+            }
+        } else if (evt == TOUCH_EVT_DOUBLE_TAP) {
+            s_last_activity_ms = now;
+            if (s_state == ROBOT_SLEEPING) {
+                s_state = ROBOT_IDLE_AWAKE;
+                display_tft_set_sleeping(false);
+            }
+            cycle_display_mode();
+        } else if (evt == TOUCH_EVT_HOLD_SLEEP) {
+            if (s_state == ROBOT_ACTIVE) {
+                ws_v2_send_session_end();
+            }
+            s_state = ROBOT_SLEEPING;
+            motor_stop();
+            display_tft_set_sleeping(true);
+            ESP_LOGI(TAG, "Forced SLEEPING via 4s touch hold");
+        }
+
+        if (s_state == ROBOT_IDLE_AWAKE) {
+            if ((now - s_last_activity_ms) >= NEMO_SLEEP_TIMEOUT_MS) {
+                s_state = ROBOT_SLEEPING;
+                motor_stop();
+                display_tft_set_sleeping(true);
+                ESP_LOGI(TAG, "Auto SLEEPING (idle timeout)");
+            } else if (now >= s_next_idle_move_ms) {
+                const char *act = idle_actions[esp_random() % 5];
+                motor_play_action(act, 145, 0);
+                schedule_next_idle_move(now);
+            }
+        }
+
+        display_tft_tick();
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}

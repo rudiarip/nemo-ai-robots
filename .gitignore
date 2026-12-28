@@ -41,6 +41,13 @@ firmware/managed_components/
 firmware/blink_test/build/
 firmware/main/nemo_config.h
 
+# Firmware v2 / ESP-IDF
+firmware-v2/build/
+firmware-v2/sdkconfig
+firmware-v2/sdkconfig.old
+firmware-v2/dependencies.lock
+firmware-v2/managed_components/
+firmware-v2/main/nemo_v2_config.h
 
 # Docker
 *.log

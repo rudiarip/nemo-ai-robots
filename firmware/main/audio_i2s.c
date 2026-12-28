@@ -27,7 +27,7 @@ static float s_dc_prev_x, s_dc_prev_y;
 /* Jitter buffer for LAN (and mild Wi-Fi jitter). Smaller prebuffer = faster first
  * word; DMA silence (auto_clear) covers brief underruns without buzz. */
 #define PLAY_QUEUE_SLOTS 28      /* 28 x 40 ms ≈ 1.1 s */
-#define PLAY_SLOT_BYTES 1920     /* 40 ms @ 24 kHz PCM16 mono */
+#define PLAY_SLOT_BYTES 1280     /* 40 ms @ 16 kHz PCM16 mono */
 #define PLAY_PREBUFFER_FRAMES 3  /* ~120 ms before first sample */
 #define PLAY_PREBUFFER_MAX_MS 200
 #define PLAY_TAIL_MS 150         /* keep mic TX off briefly after speech */
