@@ -24,10 +24,14 @@ typedef enum {
     ROBOT_ACTIVE,
 } robot_state_t;
 
+#define WEATHER_AUTO_RETURN_MS (30 * 1000) /* kembali ke wajah terakhir setelah 30 detik di mode cuaca */
+
 static volatile robot_state_t s_state = ROBOT_IDLE_AWAKE;
 static int s_display_mode = 0; /* 0=face, 1=clock, 2=weather */
 static volatile int64_t s_last_activity_ms = 0;
 static int64_t s_next_idle_move_ms = 0;
+static int64_t s_temp_emo_until_ms = 0;
+static int64_t s_weather_entered_ms = 0;
 
 static int64_t now_ms(void)
 {
@@ -45,18 +49,50 @@ static void cycle_display_mode(void)
     s_display_mode = (s_display_mode + 1) % 3;
     const char *modes[3] = {"face", "clock", "weather"};
     display_tft_set_mode(modes[s_display_mode]);
+    if (s_display_mode == 2) {
+        s_weather_entered_ms = now_ms();
+        /* Otomatis refresh cuaca (aman jika BE offline: tetap pakai latest / tampil MENUNGGU) */
+        ws_v2_send_weather_request();
+    }
+}
+
+static void play_pet_reaction(int64_t now)
+{
+    s_display_mode = 0;
+    display_tft_set_mode("face");
+    display_tft_set_sleeping(false);
+    uint32_t pick = esp_random() % 3;
+    if (pick == 0) {
+        display_tft_set_emotion("love");
+        motor_enqueue_action("wiggle", 0, 0);
+    } else if (pick == 1) {
+        display_tft_set_emotion("laugh");
+        motor_enqueue_action("happy_dance", 0, 0);
+    } else {
+        display_tft_set_emotion("wink");
+        motor_enqueue_action("curious_peek", 0, 0);
+    }
+    s_temp_emo_until_ms = now + 3500;
+    ESP_LOGI(TAG, "Pet reaction triggered (%u)", (unsigned)pick);
 }
 
 /* --- WebSocket Callbacks --- */
 static void on_ws_emotion(const char *emotion)
 {
     s_last_activity_ms = now_ms();
+    s_temp_emo_until_ms = 0;
     display_tft_set_emotion(emotion);
 }
 
 static void on_ws_display_mode(const char *mode)
 {
     s_last_activity_ms = now_ms();
+    if (!mode || strcmp(mode, "face") == 0) s_display_mode = 0;
+    else if (strcmp(mode, "clock") == 0) s_display_mode = 1;
+    else if (strcmp(mode, "weather") == 0) {
+        s_display_mode = 2;
+        s_weather_entered_ms = now_ms();
+    }
     display_tft_set_mode(mode);
 }
 
@@ -64,10 +100,21 @@ static void on_ws_voice_state(const char *state)
 {
     s_last_activity_ms = now_ms();
     display_tft_set_voice_state(state);
-    if (state && strcmp(state, "listening") == 0) {
+    if (!state) return;
+
+    if (strcmp(state, "listening") == 0 ||
+        strcmp(state, "thinking") == 0 ||
+        strcmp(state, "speaking") == 0) {
+        /* Otomatis balik ke mode face saat sesi suara Gemini aktif */
         s_state = ROBOT_ACTIVE;
-        motor_stop();
-    } else if (state && strcmp(state, "sleep") == 0) {
+        s_display_mode = 0;
+        s_temp_emo_until_ms = 0;
+        display_tft_set_mode("face");
+        display_tft_set_sleeping(false);
+        if (strcmp(state, "listening") == 0) {
+            motor_stop();
+        }
+    } else if (strcmp(state, "sleep") == 0) {
         s_state = ROBOT_SLEEPING;
         motor_stop();
         display_tft_set_sleeping(true);
@@ -83,6 +130,7 @@ static void on_ws_motor(const char *action, int speed, int duration_ms)
 static void on_ws_session_end(const char *mode)
 {
     s_last_activity_ms = now_ms();
+    s_temp_emo_until_ms = 0;
     if (mode && strcmp(mode, "sleep") == 0) {
         s_state = ROBOT_SLEEPING;
         motor_stop();
@@ -188,40 +236,69 @@ void app_main(void)
         touch_evt_t evt = touch_v2_poll();
         int64_t now = now_ms();
 
-        if (evt == TOUCH_EVT_SINGLE_TAP) {
+        if (evt == TOUCH_EVT_SINGLE_TAP || evt == TOUCH_EVT_DOUBLE_TAP) {
             s_last_activity_ms = now;
             if (s_state == ROBOT_SLEEPING) {
                 s_state = ROBOT_IDLE_AWAKE;
+                s_display_mode = 0;
                 display_tft_set_sleeping(false);
+                display_tft_set_mode("face");
                 display_tft_set_emotion("surprised");
                 motor_enqueue_action("greeting_roll", 0, 0);
-                display_tft_set_emotion("happy");
+                s_temp_emo_until_ms = now + 2200;
                 schedule_next_idle_move(now);
+                ESP_LOGI(TAG, "Woke up via touch tap");
             } else if (s_state == ROBOT_ACTIVE) {
                 motor_stop();
                 display_tft_set_emotion("shy");
             } else {
-                display_tft_set_emotion("love");
-                motor_enqueue_action("wiggle", 0, 0);
+                cycle_display_mode();
+                ESP_LOGI(TAG, "Touch tap -> display mode index %d", s_display_mode);
             }
-        } else if (evt == TOUCH_EVT_DOUBLE_TAP) {
+        } else if (evt == TOUCH_EVT_PET) {
             s_last_activity_ms = now;
-            if (s_state == ROBOT_SLEEPING) {
-                s_state = ROBOT_IDLE_AWAKE;
-                display_tft_set_sleeping(false);
+            if (s_state == ROBOT_SLEEPING) s_state = ROBOT_IDLE_AWAKE;
+            if (s_state != ROBOT_ACTIVE) {
+                play_pet_reaction(now);
+                schedule_next_idle_move(now);
             }
-            cycle_display_mode();
+        } else if (evt == TOUCH_EVT_TICKLE) {
+            s_last_activity_ms = now;
+            if (s_state == ROBOT_SLEEPING) s_state = ROBOT_IDLE_AWAKE;
+            if (s_state != ROBOT_ACTIVE) {
+                s_display_mode = 0;
+                display_tft_set_mode("face");
+                display_tft_set_sleeping(false);
+                display_tft_set_emotion("laugh");
+                motor_enqueue_action("happy_dance", 0, 0);
+                s_temp_emo_until_ms = now + 3500;
+                schedule_next_idle_move(now);
+                ESP_LOGI(TAG, "Tickle mode (3x rapid tap)!");
+            }
         } else if (evt == TOUCH_EVT_HOLD_SLEEP) {
             if (s_state == ROBOT_ACTIVE) {
                 ws_v2_send_session_end();
             }
             s_state = ROBOT_SLEEPING;
+            s_temp_emo_until_ms = 0;
             motor_stop();
             display_tft_set_sleeping(true);
             ESP_LOGI(TAG, "Forced SLEEPING via 4s touch hold");
         }
 
         if (s_state == ROBOT_IDLE_AWAKE) {
+            if (s_display_mode == 2 && s_weather_entered_ms > 0 &&
+                (now - s_weather_entered_ms) >= WEATHER_AUTO_RETURN_MS) {
+                /* Otomatis kembali ke wajah terakhir tanpa mereset ekspresi terakhir */
+                s_display_mode = 0;
+                s_weather_entered_ms = 0;
+                display_tft_set_mode("face");
+                ESP_LOGI(TAG, "Weather mode idle 30s -> auto-return to last face");
+            }
+            if (s_temp_emo_until_ms > 0 && now >= s_temp_emo_until_ms) {
+                s_temp_emo_until_ms = 0;
+                display_tft_set_emotion("happy");
+            }
             if ((now - s_last_activity_ms) >= NEMO_SLEEP_TIMEOUT_MS) {
                 s_state = ROBOT_SLEEPING;
                 motor_stop();

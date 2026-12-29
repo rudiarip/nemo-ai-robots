@@ -1,27 +1,61 @@
 #include "ws_client_v2.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "audio_i2s_v2.h"
 #include "cJSON.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_sntp.h"
 #include "esp_websocket_client.h"
 #include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "nemo_v2_config.h"
+
+#define WS_HEARTBEAT_INTERVAL_MS 25000 /* Backend read deadline = 90s */
 
 static const char *TAG = "ws_v2";
 static esp_websocket_client_handle_t s_client;
+static bool s_ws_started = false;
+static bool s_sntp_started = false;
 static bool s_connected = false;
 static bool s_authed = false;
 static ws_v2_callbacks_t s_cbs;
+
+static void start_sntp_wib(void)
+{
+    if (s_sntp_started) return;
+    s_sntp_started = true;
+    /* Zona waktu Indonesia Barat (UTC+7 / Asia/Jakarta) */
+    setenv("TZ", "WIB-7", 1);
+    tzset();
+    esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
+    esp_sntp_setservername(0, "pool.ntp.org");
+    esp_sntp_setservername(1, "time.google.com");
+    esp_sntp_init();
+    ESP_LOGI(TAG, "SNTP started (TZ=WIB-7)");
+}
 
 static void send_json_str(const char *payload)
 {
     if (!s_client || !s_connected || !payload) return;
     esp_websocket_client_send_text(s_client, payload, strlen(payload), pdMS_TO_TICKS(500));
+}
+
+static void heartbeat_task(void *arg)
+{
+    (void)arg;
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(WS_HEARTBEAT_INTERVAL_MS));
+        if (s_client && s_connected && s_authed) {
+            send_json_str("{\"type\":\"heartbeat\"}");
+        }
+    }
 }
 
 static void handle_text_msg(const char *data, int len)
@@ -38,6 +72,9 @@ static void handle_text_msg(const char *data, int len)
     if (strcmp(typ, "auth_ok") == 0) {
         s_authed = true;
         ESP_LOGI(TAG, "Authenticated with backend (v2)");
+        send_json_str("{\"type\":\"heartbeat\"}");
+    } else if (strcmp(typ, "heartbeat_ack") == 0) {
+        /* Alive */
     } else if (strcmp(typ, "set_emotion") == 0) {
         const cJSON *e = cJSON_GetObjectItem(root, "emotion");
         if (cJSON_IsString(e) && s_cbs.on_emotion) s_cbs.on_emotion(e->valuestring);
@@ -112,11 +149,33 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
     }
 }
 
+static void net_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg;
+    (void)data;
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        s_connected = false;
+        s_authed = false;
+        ESP_LOGW(TAG, "Wi-Fi disconnected, reconnecting...");
+        esp_wifi_connect();
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        start_sntp_wib();
+        if (s_client && !s_ws_started) {
+            s_ws_started = true;
+            ESP_LOGI(TAG, "Got IP, starting WebSocket client...");
+            esp_websocket_client_start(s_client);
+        }
+    }
+}
+
 static void wifi_init_sta(void)
 {
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     esp_netif_create_default_wifi_sta();
+
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, &net_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &net_event_handler, NULL));
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
@@ -133,16 +192,19 @@ static void wifi_init_sta(void)
 void ws_v2_init(const ws_v2_callbacks_t *cbs)
 {
     if (cbs) s_cbs = *cbs;
-    wifi_init_sta();
 
     esp_websocket_client_config_t ws_cfg = {
         .uri = NEMO_SERVER_URL,
         .buffer_size = 4096,
         .reconnect_timeout_ms = 5000,
+        .network_timeout_ms = 10000,
+        .ping_interval_sec = 25,
     };
     s_client = esp_websocket_client_init(&ws_cfg);
     esp_websocket_register_events(s_client, WEBSOCKET_EVENT_ANY, ws_event_handler, NULL);
-    esp_websocket_client_start(s_client);
+
+    wifi_init_sta();
+    xTaskCreate(heartbeat_task, "ws_hb_v2", 2560, NULL, 3, NULL);
 }
 
 bool ws_v2_connected(void) { return s_connected && s_authed; }
@@ -156,6 +218,13 @@ void ws_v2_send_wake_check(const char *phrase, bool matched)
     snprintf(buf, sizeof(buf), "{\"type\":\"wake_check\",\"phrase\":\"%s\",\"matched\":%s}",
              phrase ? phrase : "halo nemo", matched ? "true" : "false");
     send_json_str(buf);
+}
+
+void ws_v2_send_weather_request(void)
+{
+    /* Aman saat backend offline: diam tanpa error jika belum terkoneksi/auth */
+    if (!s_client || !s_connected || !s_authed) return;
+    send_json_str("{\"type\":\"weather_request\"}");
 }
 
 void ws_v2_send_audio(const int16_t *pcm, size_t samples)
