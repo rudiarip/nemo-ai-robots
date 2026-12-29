@@ -6,6 +6,8 @@ void motor_init(void);
 void motor_stop(void);
 void motor_set_raw(int16_t left_pwm, int16_t right_pwm); /* -255..255 */
 
-/* Jalankan gerakan dasar atau ekspresif (nama sama dengan tool move_robot di backend Go).
- * speed: 0..255 (0 = pakai default), duration_ms: 0 = pakai durasi default animasi. */
+/* Non-blocking: masukkan gerakan ke queue FreeRTOS motor_task agar tidak memblokir WebSocket. */
+void motor_enqueue_action(const char *action, int speed, int duration_ms);
+
+/* Blocking helper (dipanggil dari motor_task). */
 void motor_play_action(const char *action, int speed, int duration_ms);

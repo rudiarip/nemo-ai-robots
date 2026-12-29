@@ -1,3 +1,4 @@
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,7 +77,7 @@ static void on_ws_voice_state(const char *state)
 static void on_ws_motor(const char *action, int speed, int duration_ms)
 {
     s_last_activity_ms = now_ms();
-    motor_play_action(action, speed, duration_ms);
+    motor_enqueue_action(action, speed, duration_ms);
 }
 
 static void on_ws_session_end(const char *mode)
@@ -99,19 +100,57 @@ static void on_ws_weather(float temp_c, const char *desc, float wind_kmh)
     display_tft_set_weather(temp_c, desc, wind_kmh);
 }
 
-/* --- Mic Task: streaming audio 16 kHz saat ACTIVE & VAD energi sederhana saat standby --- */
+/* --- Mic Task: streaming audio 16 kHz saat ACTIVE & VAD energi lokal saat standby --- */
 static void mic_task(void *arg)
 {
     (void)arg;
     int16_t buf[640]; /* 40 ms @ 16 kHz */
+    bool vad_in_speech = false;
+    int64_t vad_start_ms = 0;
+    int64_t vad_last_loud_ms = 0;
+    int64_t wake_cooldown_until_ms = 0;
+
     while (1) {
         int n = audio_v2_read_mic(buf, 640);
         if (n <= 0) {
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
-        if (s_state == ROBOT_ACTIVE && audio_v2_capture_enabled() && !audio_v2_playback_active()) {
-            ws_v2_send_audio(buf, (size_t)n);
+        if (s_state == ROBOT_ACTIVE) {
+            vad_in_speech = false;
+            if (audio_v2_capture_enabled() && !audio_v2_playback_active()) {
+                ws_v2_send_audio(buf, (size_t)n);
+            }
+            continue;
+        }
+
+        /* Standby local VAD hook untuk memicu wake_check ("Halo Nemo" / "Hai Nemo") */
+        if (audio_v2_playback_active()) {
+            vad_in_speech = false;
+            continue;
+        }
+        int64_t sum_sq = 0;
+        for (int i = 0; i < n; i++) {
+            int32_t v = buf[i];
+            sum_sq += (int64_t)v * (int64_t)v;
+        }
+        int rms = (int)sqrt((double)sum_sq / (double)n);
+        int64_t now = now_ms();
+
+        if (rms >= NEMO_WAKE_VAD_RMS) {
+            if (!vad_in_speech && now >= wake_cooldown_until_ms) {
+                vad_in_speech = true;
+                vad_start_ms = now;
+            }
+            vad_last_loud_ms = now;
+        } else if (vad_in_speech && (now - vad_last_loud_ms) >= NEMO_WAKE_END_SILENCE_MS) {
+            int64_t dur = vad_last_loud_ms - vad_start_ms;
+            vad_in_speech = false;
+            if (dur >= NEMO_WAKE_MIN_MS && dur <= 3500) {
+                ESP_LOGI(TAG, "Standby VAD trigger: dur=%lldms rms=%d -> wake_check", (long long)dur, rms);
+                ws_v2_send_wake_check("halo nemo", false);
+                wake_cooldown_until_ms = now + 1500;
+            }
         }
     }
 }
@@ -141,7 +180,7 @@ void app_main(void)
     s_last_activity_ms = t0;
     schedule_next_idle_move(t0);
     display_tft_set_emotion("happy");
-    motor_play_action("greeting_roll", 0, 0);
+    motor_enqueue_action("greeting_roll", 0, 0);
 
     const char *idle_actions[] = {"look_around", "wiggle", "nod_yes", "curious_peek", "sleepy_sway"};
 
@@ -155,7 +194,7 @@ void app_main(void)
                 s_state = ROBOT_IDLE_AWAKE;
                 display_tft_set_sleeping(false);
                 display_tft_set_emotion("surprised");
-                motor_play_action("greeting_roll", 0, 0);
+                motor_enqueue_action("greeting_roll", 0, 0);
                 display_tft_set_emotion("happy");
                 schedule_next_idle_move(now);
             } else if (s_state == ROBOT_ACTIVE) {
@@ -163,7 +202,7 @@ void app_main(void)
                 display_tft_set_emotion("shy");
             } else {
                 display_tft_set_emotion("love");
-                motor_play_action("wiggle", 0, 0);
+                motor_enqueue_action("wiggle", 0, 0);
             }
         } else if (evt == TOUCH_EVT_DOUBLE_TAP) {
             s_last_activity_ms = now;
@@ -190,7 +229,7 @@ void app_main(void)
                 ESP_LOGI(TAG, "Auto SLEEPING (idle timeout)");
             } else if (now >= s_next_idle_move_ms) {
                 const char *act = idle_actions[esp_random() % 5];
-                motor_play_action(act, 145, 0);
+                motor_enqueue_action(act, 145, 0);
                 schedule_next_idle_move(now);
             }
         }

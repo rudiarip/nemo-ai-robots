@@ -28,6 +28,7 @@ var upgrader = websocket.Upgrader{
 
 const (
 	maxVoiceSession = 10 * time.Minute
+	maxIdleVoice    = 30 * time.Second // auto-end idle session to save Gemini quota & battery
 	// Firmware holds ~1.0 s play queue with ~120 ms prebuffer. Stay ~320 ms ahead —
 	// enough for LAN jitter without adding a half-second of reply lag.
 	playFrameBytes = 1280 // 40 ms @ 16 kHz PCM16 mono (downsampled from Gemini 24 kHz)
@@ -107,6 +108,7 @@ type voiceSession struct {
 	speakAnnounced  atomic.Bool
 	thinkAnnounced  atomic.Bool
 	awaitReplyUntil atomic.Int64 // unix nano; drop idle mic until reply
+	lastActivity    atomic.Int64 // unix nano; updated on speech/audio/tool activity
 
 	// mic arrival jitter: largest gap between consecutive mic packets (ms, per log tick)
 	lastArr atomic.Int64 // unix nano of previous accepted packet
@@ -736,7 +738,9 @@ func (h *Hub) HandleDevice(w http.ResponseWriter, r *http.Request) {
 			h.startVoice(d)
 		case "wake_check":
 			phrase, _ := msg["phrase"].(string)
-			log.Printf("device %s wake_check phrase=%q", device.ID, phrase)
+			rms, _ := msg["rms"].(float64)
+			durMs, _ := msg["duration_ms"].(float64)
+			log.Printf("device %s wake_check phrase=%q rms=%.0f dur=%.0fms", device.ID, phrase, rms, durMs)
 			if matched, _ := msg["matched"].(bool); matched {
 				h.startVoice(d)
 			}
@@ -870,6 +874,7 @@ func (h *Hub) forwardMic(d *deviceConn, vs *voiceSession, pcm []byte) {
 	}
 
 	vs.noteArrival()
+	vs.lastActivity.Store(time.Now().UnixNano())
 	send := func(frame []byte) {
 		if err := gs.SendAudio(frame); err != nil {
 			now := time.Now().UnixNano()
@@ -934,6 +939,7 @@ func (h *Hub) buildVoiceHandlers(ctx context.Context, d *deviceConn, vs *voiceSe
 		OnAudio: func(pcm []byte) {
 			vs.reconnects.Store(0)
 			vs.watchdogTimeouts.Store(0)
+			vs.lastActivity.Store(time.Now().UnixNano())
 			vs.outBytes.Add(int64(len(pcm)))
 			vs.prevOK.Store(false) // mic gaps while Nemo speaks are not network issues
 			vs.clearAwaitReply()
@@ -964,6 +970,7 @@ func (h *Hub) buildVoiceHandlers(ctx context.Context, d *deviceConn, vs *voiceSe
 			h.flushPlayback(d, vs, "gemini-interrupt")
 		},
 		OnToolCall: func(name string, args map[string]any) map[string]any {
+			vs.lastActivity.Store(time.Now().UnixNano())
 			log.Printf("voice %s: tool %s %v", d.id, name, args)
 			return h.handleTool(d, name, args)
 		},
@@ -1145,6 +1152,18 @@ func (h *Hub) runWatchdog(ctx context.Context, d *deviceConn, vs *voiceSession) 
 			return
 		case now := <-t.C:
 			h.checkAwaitTimeout(ctx, d, vs, now)
+			if last := vs.lastActivity.Load(); last > 0 &&
+				!vs.replyPending.Load() &&
+				vs.awaitReplyUntil.Load() == 0 &&
+				!vs.isTalking() &&
+				now.UnixNano()-vs.speakUntil.Load() > 0 &&
+				now.UnixNano()-last >= int64(maxIdleVoice) {
+				log.Printf("voice %s: idle %s -> auto-closing session", d.id, maxIdleVoice)
+				_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "idle"})
+				_ = d.writeJSON(map[string]string{"type": "session_end_ack", "mode": "idle"})
+				d.endVoice()
+				return
+			}
 		}
 	}
 }
@@ -1165,6 +1184,7 @@ func (h *Hub) startVoice(d *deviceConn) {
 		micCh:   make(chan []byte, 48), // ~2 s @ 40 ms frames; drop on overflow
 		cancel:  cancel,
 	}
+	vs.lastActivity.Store(time.Now().UnixNano())
 
 	var owner atomic.Pointer[gemini.LiveSession]
 	handlers := h.buildVoiceHandlers(ctx, d, vs, &owner)
@@ -1483,18 +1503,35 @@ var emotionMotionMap = map[string]string{
 }
 
 // downsample24kTo16k converts PCM16 LE mono 24 kHz audio (from Gemini Live) to 16 kHz.
-// Uses exact 3:2 linear interpolation: every 3 input samples produce 2 output samples.
+// Applies a lightweight 3-tap low-pass smoothing filter (1-2-1) before 3:2 linear
+// interpolation to reduce high-frequency aliasing artifacts.
 func downsample24kTo16k(pcm []byte) []byte {
 	inSamples := len(pcm) / 2
 	if inSamples < 3 {
 		return pcm
 	}
+	smoothed := make([]int32, inSamples)
+	readS := func(idx int) int32 {
+		return int32(int16(uint16(pcm[2*idx]) | uint16(pcm[2*idx+1])<<8))
+	}
+	for i := 0; i < inSamples; i++ {
+		prev := readS(i)
+		if i > 0 {
+			prev = readS(i - 1)
+		}
+		curr := readS(i)
+		next := curr
+		if i+1 < inSamples {
+			next = readS(i + 1)
+		}
+		smoothed[i] = (prev + 2*curr + next) / 4
+	}
 	groups := inSamples / 3
 	out := make([]byte, groups*4)
 	for i := 0; i < groups; i++ {
-		s0 := int32(int16(uint16(pcm[6*i]) | uint16(pcm[6*i+1])<<8))
-		s1 := int32(int16(uint16(pcm[6*i+2]) | uint16(pcm[6*i+3])<<8))
-		s2 := int32(int16(uint16(pcm[6*i+4]) | uint16(pcm[6*i+5])<<8))
+		s0 := smoothed[3*i]
+		s1 := smoothed[3*i+1]
+		s2 := smoothed[3*i+2]
 		o0 := s0
 		o1 := (s1 + s2) / 2
 		out[4*i] = byte(uint16(o0))

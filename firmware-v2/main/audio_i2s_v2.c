@@ -41,6 +41,7 @@ static void play_task(void *arg)
     play_msg_t msg;
     bool playing = false;
     TickType_t first = 0;
+    static int32_t tx32[PLAY_SLOT_BYTES / 2];
 
     while (1) {
         UBaseType_t queued = uxQueueMessagesWaiting(s_play_q);
@@ -77,8 +78,13 @@ static void play_task(void *arg)
         s_playing = true;
         s_last_play_tick = xTaskGetTickCount();
         size_t written = 0;
-        const uint8_t *buf = s_play_pool + ((size_t)msg.slot * PLAY_SLOT_BYTES);
-        i2s_channel_write(s_tx, buf, msg.len, &written, pdMS_TO_TICKS(500));
+        const int16_t *pcm16 = (const int16_t *)(s_play_pool + ((size_t)msg.slot * PLAY_SLOT_BYTES));
+        int samples = (int)(msg.len / sizeof(int16_t));
+        if (samples > (PLAY_SLOT_BYTES / 2)) samples = PLAY_SLOT_BYTES / 2;
+        for (int i = 0; i < samples; i++) {
+            tx32[i] = ((int32_t)pcm16[i]) << 16;
+        }
+        i2s_channel_write(s_tx, tx32, (size_t)samples * sizeof(int32_t), &written, pdMS_TO_TICKS(500));
         s_last_play_tick = xTaskGetTickCount();
         xQueueSend(s_free_q, &msg.slot, 0);
     }
@@ -95,7 +101,7 @@ void audio_v2_init(void)
         }
     }
 
-    /* Full-duplex 1 port I2S_NUM_0: INMP441 & MAX98357 share BCLK (GPIO8) and WS (GPIO9) @ 16 kHz */
+    /* Full-duplex 1 port I2S_NUM_0: INMP441 & MAX98357 share BCLK (GPIO8) and WS (GPIO9) @ 16 kHz, 32-bit slot */
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     chan_cfg.dma_desc_num = 6;
     chan_cfg.dma_frame_num = 320;
@@ -108,7 +114,7 @@ void audio_v2_init(void)
 
     i2s_std_config_t std_cfg = {
         .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(NEMO_MIC_RATE_HZ),
-        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO),
         .gpio_cfg = {
             .mclk = I2S_GPIO_UNUSED,
             .bclk = PIN_I2S_BCLK,
@@ -129,7 +135,7 @@ void audio_v2_init(void)
 
     xTaskCreate(play_task, "spk_v2", 4096, NULL, 6, NULL);
     s_ok = true;
-    ESP_LOGI(TAG, "Full-duplex I2S ready @ %dHz (BCLK=%d WS=%d MIC_SD=%d AMP_DIN=%d)",
+    ESP_LOGI(TAG, "Full-duplex I2S 32-bit ready @ %dHz (BCLK=%d WS=%d MIC_SD=%d AMP_DIN=%d)",
              NEMO_MIC_RATE_HZ, PIN_I2S_BCLK, PIN_I2S_WS, PIN_I2S_MIC_SD, PIN_I2S_AMP_DIN);
 }
 
@@ -183,12 +189,14 @@ void audio_v2_play_pcm(const uint8_t *data, size_t len)
 int audio_v2_read_mic(int16_t *buf, int max_samples)
 {
     if (!s_ok || !s_rx || !buf || max_samples <= 0) return 0;
+    static int32_t rx32[640];
     size_t bytes_read = 0;
     int n = max_samples > 640 ? 640 : max_samples;
-    i2s_channel_read(s_rx, buf, n * sizeof(int16_t), &bytes_read, pdMS_TO_TICKS(60));
-    int samples = (int)(bytes_read / sizeof(int16_t));
+    i2s_channel_read(s_rx, rx32, (size_t)n * sizeof(int32_t), &bytes_read, pdMS_TO_TICKS(60));
+    int samples = (int)(bytes_read / sizeof(int32_t));
     for (int i = 0; i < samples; i++) {
-        float x = (float)buf[i];
+        /* INMP441 mengirim 24-bit left-aligned pada slot 32-bit; geser >> 15 untuk headroom & gain optimal */
+        float x = (float)(rx32[i] >> 15);
         float y = x - s_dc_prev_x + 0.995f * s_dc_prev_y;
         s_dc_prev_x = x;
         s_dc_prev_y = y;
