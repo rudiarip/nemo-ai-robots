@@ -204,7 +204,7 @@ static void wifi_init_sta(void)
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
     ESP_ERROR_CHECK(esp_wifi_start());
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE)); /* Matikan modem-sleep agar DHCP & WS stabil */
-    ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20)); /* 20 MHz lebih stabil di sinyal lemah */
+    ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW20)); /* 20 MHz lebih stabil di sinyal lemah */
     esp_wifi_set_max_tx_power(80); /* 20 dBm max TX power */
     ESP_ERROR_CHECK(esp_wifi_connect());
     ESP_LOGI(TAG, "Wi-Fi connecting to %s (PS_NONE, HT20, TX=20dBm)...", NEMO_WIFI_SSID);
