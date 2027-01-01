@@ -746,7 +746,7 @@ func (h *Hub) HandleDevice(w http.ResponseWriter, r *http.Request) {
 	h.online[device.ID] = d
 	h.mu.Unlock()
 	_ = h.store.TouchDevice(device.ID)
-	log.Printf("device online: %s (%s)", device.Name, device.ID)
+	log.Printf("device online: %s (%s) type=%s motors=%v", device.Name, device.ID, d.deviceType, d.caps.Motors)
 
 	wxDone := make(chan struct{})
 	if h.weatherPush {
@@ -1552,6 +1552,7 @@ func (h *Hub) handleTool(d *deviceConn, name string, args map[string]any) map[st
 			return map[string]any{"ok": false, "error": "invalid motor action"}
 		}
 		if !d.caps.Motors {
+			log.Printf("voice %s: move_robot %s SKIPPED (type=%s motors=false)", d.id, action, d.deviceType)
 			return map[string]any{"ok": false, "error": "device has no motors"}
 		}
 		cmd := map[string]any{"type": "motor", "action": action, "source": "tool"}
@@ -1561,7 +1562,11 @@ func (h *Hub) handleTool(d *deviceConn, name string, args map[string]any) map[st
 		if dur, ok := args["duration_ms"].(float64); ok && dur > 0 && dur <= 5000 {
 			cmd["duration_ms"] = int(dur)
 		}
-		_ = d.writeJSON(cmd)
+		if err := d.writeJSON(cmd); err != nil {
+			log.Printf("voice %s: move_robot %s writeJSON err=%v", d.id, action, err)
+			return map[string]any{"ok": false, "error": err.Error()}
+		}
+		log.Printf("voice %s: move_robot -> sent %v", d.id, cmd)
 		return map[string]any{"ok": true, "action": action}
 
 	case "end_session":

@@ -120,7 +120,8 @@ void motor_play_action(const char *action, int speed, int duration_ms)
     }
     s_abort = false;
     int sp = (speed > 0 && speed <= 255) ? speed : NEMO_MOTOR_DEFAULT_SPEED;
-    int dur = (duration_ms > 0 && duration_ms <= 5000) ? duration_ms : 260;
+    int dur = (duration_ms > 0 && duration_ms <= 5000) ? duration_ms : 650;
+    ESP_LOGI(TAG, "motor action=%s speed=%d dur=%dms", action, sp, dur);
 
     if (strcmp(action, "forward") == 0) {
         move_tethered(sp, sp, dur);
