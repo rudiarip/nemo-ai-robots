@@ -14,6 +14,7 @@
 #include "esp_websocket_client.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nemo_v2_config.h"
 
@@ -21,10 +22,12 @@
 
 static const char *TAG = "ws_v2";
 static esp_websocket_client_handle_t s_client;
-static bool s_ws_started = false;
-static bool s_sntp_started = false;
-static bool s_connected = false;
-static bool s_authed = false;
+static SemaphoreHandle_t s_send_mu = NULL;
+static volatile bool s_ws_started = false;
+static volatile bool s_sntp_started = false;
+static volatile bool s_connected = false;
+static volatile bool s_authed = false;
+static volatile bool s_audio_busy = false;
 static ws_v2_callbacks_t s_cbs;
 
 static void start_sntp_wib(void)
@@ -43,8 +46,14 @@ static void start_sntp_wib(void)
 
 static void send_json_str(const char *payload)
 {
-    if (!s_client || !s_connected || !payload) return;
-    esp_websocket_client_send_text(s_client, payload, strlen(payload), pdMS_TO_TICKS(500));
+    if (!s_client || !s_connected || !payload || !s_send_mu) return;
+    if (xSemaphoreTake(s_send_mu, pdMS_TO_TICKS(500)) != pdTRUE) {
+        return;
+    }
+    if (s_connected) {
+        esp_websocket_client_send_text(s_client, payload, strlen(payload), pdMS_TO_TICKS(2000));
+    }
+    xSemaphoreGive(s_send_mu);
 }
 
 static void heartbeat_task(void *arg)
@@ -52,7 +61,8 @@ static void heartbeat_task(void *arg)
     (void)arg;
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(WS_HEARTBEAT_INTERVAL_MS));
-        if (s_client && s_connected && s_authed) {
+        /* Skip heartbeat saat streaming audio agar tidak berebut lock WS (sama seperti v1) */
+        if (s_client && s_connected && s_authed && !s_audio_busy) {
             send_json_str("{\"type\":\"heartbeat\"}");
         }
     }
@@ -98,6 +108,10 @@ static void handle_text_msg(const char *data, int len)
                            cJSON_IsNumber(sp) ? sp->valueint : 0,
                            cJSON_IsNumber(dur) ? dur->valueint : 0);
         }
+    } else if (strcmp(typ, "session_start_ack") == 0) {
+        audio_v2_set_capture_enabled(true);
+        ESP_LOGI(TAG, "session_start_ack -> mic capture ON");
+        if (s_cbs.on_voice_state) s_cbs.on_voice_state("listening");
     } else if (strcmp(typ, "session_end_ack") == 0) {
         const cJSON *mode = cJSON_GetObjectItem(root, "mode");
         audio_v2_set_capture_enabled(false);
@@ -135,7 +149,11 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
     case WEBSOCKET_EVENT_DISCONNECTED:
         s_connected = false;
         s_authed = false;
+        s_audio_busy = false;
         audio_v2_set_capture_enabled(false);
+        if (s_cbs.on_session_end) {
+            s_cbs.on_session_end("idle");
+        }
         break;
     case WEBSOCKET_EVENT_DATA:
         if (ev->op_code == 0x2 && ev->data_ptr && ev->data_len > 0) {
@@ -185,20 +203,32 @@ static void wifi_init_sta(void)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
     ESP_ERROR_CHECK(esp_wifi_start());
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE)); /* Matikan modem-sleep agar DHCP & WS stabil */
     ESP_ERROR_CHECK(esp_wifi_connect());
-    ESP_LOGI(TAG, "Wi-Fi connecting to %s...", NEMO_WIFI_SSID);
+    ESP_LOGI(TAG, "Wi-Fi connecting to %s (PS_NONE)...", NEMO_WIFI_SSID);
 }
 
 void ws_v2_init(const ws_v2_callbacks_t *cbs)
 {
     if (cbs) s_cbs = *cbs;
+    if (!s_send_mu) {
+        s_send_mu = xSemaphoreCreateMutex();
+    }
 
     esp_websocket_client_config_t ws_cfg = {
         .uri = NEMO_SERVER_URL,
-        .buffer_size = 4096,
+        .buffer_size = 16384,
+        .task_stack = 8192,
         .reconnect_timeout_ms = 5000,
-        .network_timeout_ms = 10000,
-        .ping_interval_sec = 25,
+        .network_timeout_ms = 20000,
+        .disable_auto_reconnect = false,
+        .ping_interval_sec = 20,
+        .pingpong_timeout_sec = 60,
+        .disable_pingpong_discon = true,
+        .keep_alive_enable = true,
+        .keep_alive_idle = 30,
+        .keep_alive_interval = 10,
+        .keep_alive_count = 3,
     };
     s_client = esp_websocket_client_init(&ws_cfg);
     esp_websocket_register_events(s_client, WEBSOCKET_EVENT_ANY, ws_event_handler, NULL);
@@ -239,6 +269,14 @@ void ws_v2_send_weather_request(void)
 
 void ws_v2_send_audio(const int16_t *pcm, size_t samples)
 {
-    if (!s_client || !s_connected || !s_authed || !pcm || samples == 0) return;
-    esp_websocket_client_send_bin(s_client, (const char *)pcm, samples * sizeof(int16_t), pdMS_TO_TICKS(100));
+    if (!s_client || !s_connected || !s_authed || !pcm || samples == 0 || !s_send_mu) return;
+    if (!esp_websocket_client_is_connected(s_client)) return;
+    /* One in-flight send + timeout panjang agar jitter Wi-Fi tidak memicu transport_poll_write(0) (sama seperti v1) */
+    if (xSemaphoreTake(s_send_mu, pdMS_TO_TICKS(50)) != pdTRUE) return;
+    s_audio_busy = true;
+    if (s_connected) {
+        esp_websocket_client_send_bin(s_client, (const char *)pcm, samples * sizeof(int16_t), pdMS_TO_TICKS(8000));
+    }
+    s_audio_busy = false;
+    xSemaphoreGive(s_send_mu);
 }

@@ -1,5 +1,6 @@
 #include "audio_i2s_v2.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -84,11 +85,64 @@ static void play_task(void *arg)
         for (int i = 0; i < samples; i++) {
             tx32[i] = ((int32_t)pcm16[i]) << 16;
         }
-        i2s_channel_write(s_tx, tx32, (size_t)samples * sizeof(int32_t), &written, pdMS_TO_TICKS(500));
+        esp_err_t werr = i2s_channel_write(s_tx, tx32, (size_t)samples * sizeof(int32_t), &written, pdMS_TO_TICKS(500));
+        static bool s_logged_first_tx = false;
+        if (werr != ESP_OK) {
+            ESP_LOGW(TAG, "i2s TX write err=%s (samples=%d)", esp_err_to_name(werr), samples);
+        } else if (!s_logged_first_tx) {
+            s_logged_first_tx = true;
+            ESP_LOGI(TAG, "First speaker TX frame OK: samples=%d written=%uB", samples, (unsigned)written);
+        }
         s_last_play_tick = xTaskGetTickCount();
         xQueueSend(s_free_q, &msg.slot, 0);
     }
 }
+
+/* Set ke 1 untuk mode tes speaker berulang (880Hz + 1320Hz tiap ~1.7 dtk), 0 untuk normal */
+#define AUDIO_SPEAKER_TEST_MODE 0
+
+#if AUDIO_SPEAKER_TEST_MODE
+static void write_tone(float freq_hz, int duration_ms, float amp)
+{
+    static int32_t buf32[320];
+    const int sr = NEMO_MIC_RATE_HZ;
+    const int total = (sr * duration_ms) / 1000;
+    const int fade = sr / 100; /* 10 ms fade-in/out */
+    for (int pos = 0; pos < total; pos += 320) {
+        int n = total - pos;
+        if (n > 320) n = 320;
+        for (int i = 0; i < n; i++) {
+            int idx = pos + i;
+            float env = 1.0f;
+            if (idx < fade) env = (float)idx / (float)fade;
+            else if (idx > total - fade) env = (float)(total - idx) / (float)fade;
+            float s = sinf(2.0f * 3.14159265f * freq_hz * (float)idx / (float)sr);
+            int16_t pcm = (int16_t)(s * amp * env);
+            buf32[i] = ((int32_t)pcm) << 16;
+        }
+        size_t w = 0;
+        esp_err_t err = i2s_channel_write(s_tx, buf32, (size_t)n * sizeof(int32_t), &w, pdMS_TO_TICKS(500));
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "[SPK TEST] write err=%s", esp_err_to_name(err));
+            return;
+        }
+    }
+}
+
+static void speaker_test_task(void *arg)
+{
+    (void)arg;
+    int cycle = 0;
+    while (1) {
+        cycle++;
+        write_tone(880.0f, 250, 22000.0f);
+        write_tone(1320.0f, 250, 22000.0f);
+        ESP_LOGI(TAG, "[SPK TEST] beep-boop #%d OK (BCLK=%d WS=%d DOUT=%d)",
+                 cycle, PIN_I2S_BCLK, PIN_I2S_WS, PIN_I2S_AMP_DIN);
+        vTaskDelay(pdMS_TO_TICKS(1200));
+    }
+}
+#endif
 
 void audio_v2_init(void)
 {
@@ -126,14 +180,33 @@ void audio_v2_init(void)
     };
     std_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT;
 
-    if (i2s_channel_init_std_mode(s_tx, &std_cfg) == ESP_OK) {
-        i2s_channel_enable(s_tx);
-    }
-    if (i2s_channel_init_std_mode(s_rx, &std_cfg) == ESP_OK) {
-        i2s_channel_enable(s_rx);
+    i2s_std_config_t tx_cfg = std_cfg;
+    tx_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_BOTH; /* MAX98357 always plays mono on L+R regardless of SD pin */
+
+    esp_err_t err = i2s_channel_init_std_mode(s_tx, &tx_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "TX init failed: %s", esp_err_to_name(err));
+    } else {
+        err = i2s_channel_enable(s_tx);
+        ESP_LOGI(TAG, "TX channel enable (BCLK=%d WS=%d DOUT=%d): %s",
+                 PIN_I2S_BCLK, PIN_I2S_WS, PIN_I2S_AMP_DIN, esp_err_to_name(err));
     }
 
+    err = i2s_channel_init_std_mode(s_rx, &std_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "RX init failed: %s", esp_err_to_name(err));
+    } else {
+        err = i2s_channel_enable(s_rx);
+        ESP_LOGI(TAG, "RX channel enable (DIN=%d): %s", PIN_I2S_MIC_SD, esp_err_to_name(err));
+    }
+
+#if AUDIO_SPEAKER_TEST_MODE
+    (void)play_task;
+    ESP_LOGW(TAG, "=== SPEAKER TEST MODE AKTIF (loop 880Hz + 1320Hz tiap 1.7 dtk) ===");
+    xTaskCreate(speaker_test_task, "spk_test", 4096, NULL, 6, NULL);
+#else
     xTaskCreate(play_task, "spk_v2", 4096, NULL, 6, NULL);
+#endif
     s_ok = true;
     ESP_LOGI(TAG, "Full-duplex I2S 32-bit ready @ %dHz (BCLK=%d WS=%d MIC_SD=%d AMP_DIN=%d)",
              NEMO_MIC_RATE_HZ, PIN_I2S_BCLK, PIN_I2S_WS, PIN_I2S_MIC_SD, PIN_I2S_AMP_DIN);

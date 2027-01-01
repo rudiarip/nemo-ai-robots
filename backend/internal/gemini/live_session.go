@@ -39,7 +39,7 @@ const liveSystemPrompt = "Kamu adalah Nemo, robot teman meja yang hangat dan ter
 	"Jika pengguna sebut nama/preferensi/fakta penting, panggil remember_fact. " +
 	"Jika ditanya cuaca, panggil get_weather lalu jawab singkat. " +
 	"Jika diminta ganti ekspresi, panggil set_emotion saja. " +
-	"Jika robot beroda diminta bergerak/berjoget/menengok, panggil move_robot dengan aksi yang sesuai. " +
+	"Jika diminta bergerak/jalan/berjoget/menengok, WAJIB panggil move_robot: maju=forward, mundur=backward, belok kiri=turn_left, belok kanan=turn_right, putar kiri=spin_left, putar kanan=spin_right, berhenti/stop=stop, joget=happy_dance, goyang=wiggle. " +
 	"Jika pengguna berpamitan (mis. 'Dadah Nemo', 'Sampai jumpa', 'Udahan ya', atau 'Tidur Nemo'), ucapkan salam perpisahan singkat lalu panggil end_session (mode 'sleep' untuk Tidur Nemo, selain itu 'idle'). " +
 	"Salam dan obrolan harus sesuai waktu lokal di system instruction — jangan salah periode hari."
 
@@ -246,7 +246,7 @@ func toolDeclarations(nonBlocking bool) []map[string]any {
 		},
 		{
 			"name":        "move_robot",
-			"description": "Gerakkan motor robot Nemo v2.0 (hanya efektif pada device beroda).",
+			"description": "Gerakkan roda/motor Nemo v2.0. Mapping: maju=forward, mundur=backward, belok kiri=turn_left, belok kanan=turn_right, putar kiri=spin_left, putar kanan=spin_right, berhenti/stop=stop, joget=happy_dance, goyang=wiggle, angguk=nod_yes, geleng=shake_no, tengok=look_around.",
 			"parameters": map[string]any{
 				"type": "OBJECT",
 				"properties": map[string]any{

@@ -159,8 +159,8 @@ static void send_wake_ring_clip(const int16_t *ring, size_t count, size_t write_
     /* Hitung posisi awal (sampel tertua) di ring buffer sirkular */
     size_t start = (count < WAKE_RING_SAMPLES) ? 0 : write_pos;
     size_t sent = 0;
-    int16_t chunk[640]; /* 40 ms @ 16 kHz = 1280 byte */
-    while (sent < count) {
+    static int16_t chunk[640]; /* static agar tidak memakan stack task mic_v2 */
+    while (sent < count && ws_v2_connected()) {
         size_t take = count - sent;
         if (take > 640) take = 640;
         for (size_t i = 0; i < take; i++) {
@@ -168,7 +168,7 @@ static void send_wake_ring_clip(const int16_t *ring, size_t count, size_t write_
         }
         ws_v2_send_audio(chunk, take);
         sent += take;
-        vTaskDelay(pdMS_TO_TICKS(4)); /* pacing agar TCP window ESP32 tetap lancar */
+        vTaskDelay(pdMS_TO_TICKS(15)); /* pacing lebih halus agar TCP buffer Wi-Fi tidak penuh */
     }
 }
 
@@ -286,7 +286,7 @@ void app_main(void)
         .on_weather = on_ws_weather,
     };
     ws_v2_init(&cbs);
-    xTaskCreate(mic_task, "mic_v2", 4096, NULL, 5, NULL);
+    xTaskCreate(mic_task, "mic_v2", 8192, NULL, 5, NULL);
 
     int64_t t0 = now_ms();
     s_last_activity_ms = t0;
@@ -342,6 +342,7 @@ void app_main(void)
         } else if (evt == TOUCH_EVT_HOLD_SLEEP) {
             if (s_state == ROBOT_ACTIVE) {
                 ws_v2_send_session_end();
+                audio_v2_set_capture_enabled(false);
             }
             s_state = ROBOT_SLEEPING;
             s_temp_emo_until_ms = 0;
