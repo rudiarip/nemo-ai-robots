@@ -212,11 +212,21 @@ bool ws_v2_connected(void) { return s_connected && s_authed; }
 void ws_v2_send_session_start(void) { send_json_str("{\"type\":\"session_start\"}"); }
 void ws_v2_send_session_end(void) { send_json_str("{\"type\":\"session_end\"}"); }
 
-void ws_v2_send_wake_check(const char *phrase, bool matched)
+void ws_v2_send_wake_clip_start(int sample_rate)
 {
-    char buf[160];
-    snprintf(buf, sizeof(buf), "{\"type\":\"wake_check\",\"phrase\":\"%s\",\"matched\":%s}",
-             phrase ? phrase : "halo nemo", matched ? "true" : "false");
+    if (!s_client || !s_connected || !s_authed) return;
+    char buf[96];
+    snprintf(buf, sizeof(buf), "{\"type\":\"wake_clip_start\",\"sample_rate\":%d}", sample_rate);
+    send_json_str(buf);
+}
+
+void ws_v2_send_wake_check(const char *phrase, bool matched, int rms, int duration_ms)
+{
+    if (!s_client || !s_connected || !s_authed) return;
+    char buf[192];
+    snprintf(buf, sizeof(buf),
+             "{\"type\":\"wake_check\",\"phrase\":\"%s\",\"matched\":%s,\"rms\":%d,\"duration_ms\":%d}",
+             phrase ? phrase : "halo nemo", matched ? "true" : "false", rms, duration_ms);
     send_json_str(buf);
 }
 

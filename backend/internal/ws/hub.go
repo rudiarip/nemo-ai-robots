@@ -483,6 +483,8 @@ func (v *voiceSession) micMuted() bool {
 	return len(v.ch) > 0 || time.Now().UnixNano() < v.speakUntil.Load()
 }
 
+const wakeClipMaxBytes = 16000 * 2 * 2 // max 2.0 s @ 16 kHz PCM16 mono
+
 type deviceConn struct {
 	id         string
 	deviceType string
@@ -491,6 +493,59 @@ type deviceConn struct {
 	wmu        sync.Mutex // gorilla allows one concurrent writer
 	mu         sync.Mutex // guards vs
 	vs         *voiceSession
+
+	wakeMu     sync.Mutex
+	wakeActive bool
+	wakeRate   int
+	wakeBuf    []byte
+	wakeBusy   atomic.Bool
+}
+
+func (d *deviceConn) startWakeClip(sampleRate int) {
+	if sampleRate <= 0 {
+		sampleRate = gemini.MicSampleRate
+	}
+	d.wakeMu.Lock()
+	d.wakeActive = true
+	d.wakeRate = sampleRate
+	d.wakeBuf = d.wakeBuf[:0]
+	d.wakeMu.Unlock()
+}
+
+func (d *deviceConn) appendWakeChunk(data []byte) bool {
+	d.wakeMu.Lock()
+	defer d.wakeMu.Unlock()
+	if !d.wakeActive {
+		return false
+	}
+	rem := wakeClipMaxBytes - len(d.wakeBuf)
+	if rem > 0 {
+		if len(data) > rem {
+			data = data[:rem]
+		}
+		d.wakeBuf = append(d.wakeBuf, data...)
+	}
+	return true
+}
+
+func (d *deviceConn) takeWakeClip() ([]byte, int) {
+	d.wakeMu.Lock()
+	defer d.wakeMu.Unlock()
+	if !d.wakeActive {
+		return nil, gemini.MicSampleRate
+	}
+	d.wakeActive = false
+	rate := d.wakeRate
+	if rate <= 0 {
+		rate = gemini.MicSampleRate
+	}
+	if len(d.wakeBuf) == 0 {
+		return nil, rate
+	}
+	out := make([]byte, len(d.wakeBuf))
+	copy(out, d.wakeBuf)
+	d.wakeBuf = d.wakeBuf[:0]
+	return out, rate
 }
 
 func (d *deviceConn) stopMotorsIfSupported() {
@@ -717,6 +772,10 @@ func (h *Hub) HandleDevice(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = h.store.TouchDevice(device.ID)
 		if mt == websocket.BinaryMessage {
+			// If standby wake clip capture is active, buffer audio instead of dropping it.
+			if d.session() == nil && d.appendWakeChunk(data) {
+				continue
+			}
 			// Never block the device reader on Gemini writes — a stalled read fills
 			// TCP window and the ESP websocket client disconnects on send timeout.
 			h.enqueueMic(d, data)
@@ -736,13 +795,27 @@ func (h *Hub) HandleDevice(w http.ResponseWriter, r *http.Request) {
 			go h.pushWeather(d)
 		case "session_start":
 			h.startVoice(d)
+		case "wake_clip_start":
+			if d.session() == nil && !d.wakeBusy.Load() {
+				rate := int(gemini.MicSampleRate)
+				if r, ok := msg["sample_rate"].(float64); ok && r > 0 {
+					rate = int(r)
+				}
+				d.startWakeClip(rate)
+			}
 		case "wake_check":
 			phrase, _ := msg["phrase"].(string)
 			rms, _ := msg["rms"].(float64)
 			durMs, _ := msg["duration_ms"].(float64)
-			log.Printf("device %s wake_check phrase=%q rms=%.0f dur=%.0fms", device.ID, phrase, rms, durMs)
-			if matched, _ := msg["matched"].(bool); matched {
-				h.startVoice(d)
+			clip, clipRate := d.takeWakeClip()
+			matched, _ := msg["matched"].(bool)
+			if len(clip) > 0 {
+				go h.verifyWakeAndStart(d, clip, clipRate, rms, durMs)
+			} else {
+				log.Printf("device %s wake_check phrase=%q rms=%.0f dur=%.0fms matched=%v (no clip)", device.ID, phrase, rms, durMs, matched)
+				if matched {
+					h.startVoice(d)
+				}
 			}
 		case "session_end":
 			d.endVoice()
@@ -803,6 +876,35 @@ func (h *Hub) enqueueMic(d *deviceConn, data []byte) {
 	case vs.micCh <- pcm:
 	default:
 		vs.micMuted_.Add(1) // drop oldest-path pressure; count as muted/dropped
+	}
+}
+
+func (h *Hub) verifyWakeAndStart(d *deviceConn, clip []byte, sampleRate int, rms, durMs float64) {
+	if d.session() != nil {
+		return
+	}
+	if !d.wakeBusy.CompareAndSwap(false, true) {
+		log.Printf("device %s wake_verify skipped (busy)", d.id)
+		return
+	}
+	defer d.wakeBusy.Store(false)
+
+	if h.gemini == nil || !h.gemini.Enabled() {
+		log.Printf("device %s wake_verify skipped (gemini disabled)", d.id)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	res, err := h.gemini.VerifyWakeWord(ctx, clip, sampleRate)
+	if err != nil {
+		log.Printf("device %s wake_verify error rms=%.0f dur=%.0fms bytes=%d: %v", d.id, rms, durMs, len(clip), err)
+		return
+	}
+	log.Printf("device %s wake_verify rms=%.0f dur=%.0fms bytes=%d transcript=%q wake=%v",
+		d.id, rms, durMs, len(clip), res.Transcript, res.Wake)
+	if res.Wake && d.session() == nil {
+		h.startVoice(d)
 	}
 }
 

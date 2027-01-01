@@ -5,6 +5,7 @@
 
 #include "audio_i2s_v2.h"
 #include "display_tft.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -148,12 +149,48 @@ static void on_ws_weather(float temp_c, const char *desc, float wind_kmh)
     display_tft_set_weather(temp_c, desc, wind_kmh);
 }
 
-/* --- Mic Task: streaming audio 16 kHz saat ACTIVE & VAD energi lokal saat standby --- */
+#define WAKE_RING_SAMPLES (NEMO_MIC_RATE_HZ * 2) /* 2.0 s @ 16 kHz = 64 KB */
+
+static void send_wake_ring_clip(const int16_t *ring, size_t count, size_t write_pos)
+{
+    if (!ring || count == 0 || !ws_v2_connected()) return;
+    ws_v2_send_wake_clip_start(NEMO_MIC_RATE_HZ);
+
+    /* Hitung posisi awal (sampel tertua) di ring buffer sirkular */
+    size_t start = (count < WAKE_RING_SAMPLES) ? 0 : write_pos;
+    size_t sent = 0;
+    int16_t chunk[640]; /* 40 ms @ 16 kHz = 1280 byte */
+    while (sent < count) {
+        size_t take = count - sent;
+        if (take > 640) take = 640;
+        for (size_t i = 0; i < take; i++) {
+            chunk[i] = ring[(start + sent + i) % WAKE_RING_SAMPLES];
+        }
+        ws_v2_send_audio(chunk, take);
+        sent += take;
+        vTaskDelay(pdMS_TO_TICKS(4)); /* pacing agar TCP window ESP32 tetap lancar */
+    }
+}
+
+/* --- Mic Task: streaming audio 16 kHz saat ACTIVE & ring buffer ~2s untuk wake_check --- */
 static void mic_task(void *arg)
 {
     (void)arg;
     int16_t buf[640]; /* 40 ms @ 16 kHz */
+    int16_t *wake_ring = heap_caps_malloc(WAKE_RING_SAMPLES * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!wake_ring) {
+        wake_ring = malloc(WAKE_RING_SAMPLES * sizeof(int16_t));
+    }
+    if (!wake_ring) {
+        ESP_LOGE(TAG, "Failed to allocate 2s wake ring buffer!");
+    } else {
+        ESP_LOGI(TAG, "Wake ring buffer ready (%d samples / 2.0s)", WAKE_RING_SAMPLES);
+    }
+    size_t ring_pos = 0;
+    size_t ring_count = 0;
+
     bool vad_in_speech = false;
+    int vad_peak_rms = 0;
     int64_t vad_start_ms = 0;
     int64_t vad_last_loud_ms = 0;
     int64_t wake_cooldown_until_ms = 0;
@@ -166,17 +203,35 @@ static void mic_task(void *arg)
         }
         if (s_state == ROBOT_ACTIVE) {
             vad_in_speech = false;
+            vad_peak_rms = 0;
+            ring_pos = 0;
+            ring_count = 0;
             if (audio_v2_capture_enabled() && !audio_v2_playback_active()) {
                 ws_v2_send_audio(buf, (size_t)n);
             }
             continue;
         }
 
-        /* Standby local VAD hook untuk memicu wake_check ("Halo Nemo" / "Hai Nemo") */
-        if (audio_v2_playback_active()) {
+        /* Standby local VAD + ring buffer ~2s untuk verifikasi "Halo Nemo" / "Hai Nemo" di backend */
+        if (audio_v2_playback_active() || !ws_v2_connected()) {
             vad_in_speech = false;
+            vad_peak_rms = 0;
+            ring_pos = 0;
+            ring_count = 0;
             continue;
         }
+
+        /* Simpan frame audio terbaru ke ring buffer sirkular */
+        if (wake_ring) {
+            for (int i = 0; i < n; i++) {
+                wake_ring[ring_pos] = buf[i];
+                ring_pos = (ring_pos + 1) % WAKE_RING_SAMPLES;
+                if (ring_count < WAKE_RING_SAMPLES) {
+                    ring_count++;
+                }
+            }
+        }
+
         int64_t sum_sq = 0;
         for (int i = 0; i < n; i++) {
             int32_t v = buf[i];
@@ -189,15 +244,24 @@ static void mic_task(void *arg)
             if (!vad_in_speech && now >= wake_cooldown_until_ms) {
                 vad_in_speech = true;
                 vad_start_ms = now;
+                vad_peak_rms = rms;
+            } else if (vad_in_speech && rms > vad_peak_rms) {
+                vad_peak_rms = rms;
             }
             vad_last_loud_ms = now;
         } else if (vad_in_speech && (now - vad_last_loud_ms) >= NEMO_WAKE_END_SILENCE_MS) {
             int64_t dur = vad_last_loud_ms - vad_start_ms;
+            int peak = vad_peak_rms;
             vad_in_speech = false;
+            vad_peak_rms = 0;
             if (dur >= NEMO_WAKE_MIN_MS && dur <= 3500) {
-                ESP_LOGI(TAG, "Standby VAD trigger: dur=%lldms rms=%d -> wake_check", (long long)dur, rms);
-                ws_v2_send_wake_check("halo nemo", false);
-                wake_cooldown_until_ms = now + 1500;
+                ESP_LOGI(TAG, "Standby VAD trigger: dur=%lldms peak_rms=%d -> sending %u samples wake clip",
+                         (long long)dur, peak, (unsigned)ring_count);
+                send_wake_ring_clip(wake_ring, ring_count, ring_pos);
+                ws_v2_send_wake_check("halo nemo", false, peak, (int)dur);
+                ring_pos = 0;
+                ring_count = 0;
+                wake_cooldown_until_ms = now + 2500;
             }
         }
     }

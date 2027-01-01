@@ -3,6 +3,8 @@ package gemini
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -180,5 +182,148 @@ func normalizeEmotion(e string) string {
 	default:
 		return ""
 	}
+}
+
+// WakeCheckResult is returned by VerifyWakeWord after transcribing a short standby clip.
+type WakeCheckResult struct {
+	Transcript string `json:"transcript"`
+	Wake       bool   `json:"wake"`
+}
+
+func encodePCM16WAV(pcm []byte, sampleRate int) []byte {
+	if sampleRate <= 0 {
+		sampleRate = MicSampleRate
+	}
+	dataLen := uint32(len(pcm))
+	out := make([]byte, 44+len(pcm))
+	copy(out[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(out[4:8], 36+dataLen)
+	copy(out[8:12], "WAVE")
+	copy(out[12:16], "fmt ")
+	binary.LittleEndian.PutUint32(out[16:20], 16)                // PCM chunk size
+	binary.LittleEndian.PutUint16(out[20:22], 1)                 // PCM format
+	binary.LittleEndian.PutUint16(out[22:24], 1)                 // mono
+	binary.LittleEndian.PutUint32(out[24:28], uint32(sampleRate))
+	binary.LittleEndian.PutUint32(out[28:32], uint32(sampleRate*2)) // byte rate
+	binary.LittleEndian.PutUint16(out[32:34], 2)                    // block align
+	binary.LittleEndian.PutUint16(out[34:36], 16)                   // bits per sample
+	copy(out[36:40], "data")
+	binary.LittleEndian.PutUint32(out[40:44], dataLen)
+	copy(out[44:], pcm)
+	return out
+}
+
+func matchesWakePhrase(transcript string) bool {
+	s := strings.ToLower(strings.TrimSpace(transcript))
+	s = strings.NewReplacer(",", " ", ".", " ", "!", " ", "?", " ", "-", " ", "'", "", "\"", "").Replace(s)
+	s = strings.Join(strings.Fields(s), " ")
+	for _, p := range []string{
+		"halo nemo", "hai nemo", "hallo nemo", "hey nemo", "hello nemo",
+		"halo nimo", "hai nimo", "hallo nimo", "hey nimo", "hello nimo",
+		"halo memo", "hai memo",
+	} {
+		if strings.Contains(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// VerifyWakeWord transcribes a short PCM16 mono standby clip via Gemini REST API
+// and reports whether the speaker said "Halo Nemo" or "Hai Nemo".
+func (c *LiveClient) VerifyWakeWord(ctx context.Context, pcm []byte, sampleRate int) (WakeCheckResult, error) {
+	if !c.Enabled() {
+		return WakeCheckResult{}, fmt.Errorf("GEMINI_API_KEY not configured")
+	}
+	if len(pcm) < 6400 {
+		return WakeCheckResult{}, fmt.Errorf("wake clip too short (%d bytes)", len(pcm))
+	}
+	wav := encodePCM16WAV(pcm, sampleRate)
+	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent", c.textModel())
+	prompt := "Transkripsikan klip audio pendek Bahasa Indonesia ini secara persis. " +
+		`Balas HANYA JSON tanpa markdown: {"transcript":"...","wake":true|false}. ` +
+		"Set wake=true HANYA jika pembicara menyapa Nemo dengan 'halo nemo', 'hai nemo', 'hallo nemo', 'hey nemo', atau 'hello nemo'. " +
+		"Jika hanya noise, diam, atau ucapan lain, set wake=false."
+
+	payload := map[string]any{
+		"contents": []map[string]any{
+			{
+				"role": "user",
+				"parts": []map[string]any{
+					{"text": prompt},
+					{
+						"inlineData": map[string]string{
+							"mimeType": "audio/wav",
+							"data":     base64.StdEncoding.EncodeToString(wav),
+						},
+					},
+				},
+			},
+		},
+		"generationConfig": map[string]any{
+			"responseMimeType": "application/json",
+			"temperature":      0,
+		},
+	}
+
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return WakeCheckResult{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return WakeCheckResult{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-goog-api-key", c.APIKey)
+
+	client := c.HTTP
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return WakeCheckResult{}, fmt.Errorf("wake verify request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return WakeCheckResult{}, fmt.Errorf("read wake verify response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return WakeCheckResult{}, fmt.Errorf("gemini wake verify (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+
+	var genResp struct {
+		Candidates []struct {
+			Content struct {
+				Parts []struct {
+					Text string `json:"text"`
+				} `json:"parts"`
+			} `json:"content"`
+		} `json:"candidates"`
+	}
+	if err := json.Unmarshal(raw, &genResp); err != nil {
+		return WakeCheckResult{}, fmt.Errorf("decode wake verify response: %w", err)
+	}
+	var out strings.Builder
+	if len(genResp.Candidates) > 0 {
+		for _, p := range genResp.Candidates[0].Content.Parts {
+			out.WriteString(p.Text)
+		}
+	}
+	replyText := strings.TrimSpace(out.String())
+	var res WakeCheckResult
+	if json.Unmarshal([]byte(replyText), &res) != nil {
+		res.Transcript = replyText
+	}
+	res.Transcript = strings.TrimSpace(res.Transcript)
+	// Enforce phrase check locally to avoid false-positive wakes on noise or other speech.
+	res.Wake = res.Wake && matchesWakePhrase(res.Transcript)
+	if !res.Wake && matchesWakePhrase(res.Transcript) {
+		res.Wake = true
+	}
+	return res, nil
 }
 

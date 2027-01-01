@@ -17,6 +17,7 @@ void ws_v2_init(const ws_v2_callbacks_t *cbs);
 bool ws_v2_connected(void);
 void ws_v2_send_session_start(void);
 void ws_v2_send_session_end(void);
-void ws_v2_send_wake_check(const char *phrase, bool matched);
+void ws_v2_send_wake_clip_start(int sample_rate);
+void ws_v2_send_wake_check(const char *phrase, bool matched, int rms, int duration_ms);
 void ws_v2_send_weather_request(void);
 void ws_v2_send_audio(const int16_t *pcm, size_t samples);
