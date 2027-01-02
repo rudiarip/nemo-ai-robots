@@ -21,9 +21,12 @@
 static const char *TAG = "tft_v2";
 static esp_lcd_panel_handle_t s_panel = NULL;
 
-/* Strip buffer (240 x 20 px RGB565 = 9.6 KB) — hemat RAM tanpa PSRAM */
+/* Double strip buffer (2 x 240 x 20 px RGB565 = 19.2 KB) — ping-pong DMA agar lebih mulus */
 #define STRIP_H 20
-static uint16_t s_strip[TFT_WIDTH * STRIP_H];
+static uint16_t s_strip[2][TFT_WIDTH * STRIP_H];
+
+/* Rotasi layar: 0, 90, 180, atau 270 derajat (ubah sesuai arah pin header casing horizontal) */
+#define TFT_ROTATION_DEG 0
 
 typedef enum {
     EMO_HAPPY = 0,
@@ -64,6 +67,8 @@ static bool s_sleeping = false;
 static bool s_speaking = false;
 static bool s_listening = false;
 static bool s_thinking = false;
+static bool s_wifi_online = false;
+static bool s_setup_mode = false;
 static bool s_dirty = true;
 static float s_weather_temp = 0.0f;
 static float s_weather_wind = 0.0f;
@@ -235,6 +240,27 @@ static inline bool in_music_note(int x, int y, int cx, int cy)
     bool stem = (x >= cx + 1 && x <= cx + 3 && y >= cy - 10 && y <= cy + 8);
     bool flag = (x >= cx + 2 && x <= cx + 10 && y >= cy - 10 && y <= cy - 4 && (y - (cy - 10)) <= (x - (cx + 2)) + 2);
     return head || stem || flag;
+}
+
+static inline bool in_sweat_drop(int x, int y, int cx, int cy, int r)
+{
+    if (in_ellipse(x, y, cx, cy + r / 2, r, r + 2)) return true;
+    int dy = y - (cy - r - 4);
+    if (dy >= 0 && dy <= (r * 3) / 2 + 4) {
+        int half_w = (dy * r) / ((r * 3) / 2 + 4);
+        if (abs(x - cx) <= half_w) return true;
+    }
+    return false;
+}
+
+static inline bool in_snowflake(int x, int y, int cx, int cy, int r)
+{
+    int dx = abs(x - cx), dy = abs(y - cy);
+    if (dx > r || dy > r) return false;
+    if (dx <= 1 || dy <= 1) return true;
+    int diag = abs(dx - dy);
+    if (diag <= 1 && (dx + dy) <= (r * 3) / 2) return true;
+    return false;
 }
 
 /* Cute rounded bubbly 5x7 font (renders smooth circles instead of sharp blocks for larger scales) */
@@ -623,9 +649,9 @@ static uint16_t shade_face_pixel(int x, int y)
     int rr = (s_emo == EMO_SURPRISED) ? 20 : 18;
 
     /* Cute soft blush ovals for friendly expressions */
-    if (s_emo == EMO_HAPPY || s_emo == EMO_WINK || s_emo == EMO_SHY || s_speaking) {
+    if (s_emo == EMO_HAPPY || s_emo == EMO_WINK || s_emo == EMO_SHY || s_speaking || s_listening) {
         rgb_t cheek = (s_emo == EMO_SHY) ? (rgb_t){255, 125, 165} : (rgb_t){235, 130, 160};
-        bg = apply_blush(bg, x, y, 52, 188, 150 + f.bob, cheek, (s_emo == EMO_SHY) ? 200 : 165);
+        bg = apply_blush(bg, x, y, 52, 188, 150 + f.bob, cheek, (s_emo == EMO_SHY) ? 200 : 155);
     }
 
     /* Soft outer LED glow around squircle eyes */
@@ -658,31 +684,64 @@ static uint16_t shade_face_pixel(int x, int y)
         return pack_c(eye_c);
     }
 
-    /* Voice state visualizers underneath visor eyes */
+    /* Voice state visualizers underneath visor eyes (futuristic LED visor, tanpa bentuk "O") */
     if (s_speaking) {
-        /* Sleek 5-bar pill neon waveform mouth */
-        for (int i = 0; i < 5; i++) {
-            int bx = 88 + i * 16;
-            int w = (int)(sinf(s_time_s * 14.0f + (float)i * 1.4f) * 0.5f + 0.5f);
-            int bh = 5 + (w * (f.mouth_open)) / 2;
-            if (in_round_rect(x, y, bx, 174, 4, bh, 4)) return pack_c(eye_c);
-        }
-    } else if (s_thinking) {
-        for (int i = 0; i < 3; i++) {
-            if ((x - f.think_x[i]) * (x - f.think_x[i]) + (y - f.think_y[i]) * (y - f.think_y[i]) <= 36) {
-                rgb_t cols[3] = {{255, 224, 110}, {110, 235, 215}, {255, 150, 190}};
-                return pack_c(cols[i]);
+        /* 7-bar smooth pill neon equalizer mouth (tengah lebih tinggi, animasi halus) */
+        static const float weights[7] = {0.45f, 0.72f, 0.92f, 1.0f, 0.92f, 0.72f, 0.45f};
+        for (int i = 0; i < 7; i++) {
+            int bx = 78 + i * 14;
+            float w = 0.5f + 0.5f * sinf(s_time_s * 14.0f + (float)i * 1.1f);
+            float w2 = 0.5f + 0.5f * sinf(s_time_s * 8.5f - (float)i * 0.7f);
+            int bh = 4 + (int)((w * 0.65f + w2 * 0.35f) * weights[i] * 14.0f);
+            if (in_round_rect(x, y, bx, 174, 3, bh, 3)) {
+                return pack_c(eye_c);
+            }
+            if (in_round_rect(x, y, bx, 174, 5, bh + 2, 5)) {
+                return pack_c(add_c(bg, eye_c, 65));
             }
         }
+    } else if (s_thinking) {
+        /* 3 rounded bouncing pills with soft glow */
+        rgb_t cols[3] = {{145, 220, 255}, {120, 245, 215}, {255, 224, 120}};
+        for (int i = 0; i < 3; i++) {
+            int bx = 94 + i * 26;
+            float bob = sinf(s_time_s * 6.5f - (float)i * 0.9f);
+            int by = 174 - (int)(bob * 6.0f);
+            int hw = 6 + (bob > 0.3f ? 1 : 0);
+            if (in_round_rect(x, y, bx, by, hw, 4, 4)) return pack_c(cols[i]);
+            if (in_round_rect(x, y, bx, by, hw + 2, 6, 6)) return pack_c(add_c(bg, cols[i], 60));
+        }
     } else if (s_listening) {
-        int pr = 10 + (f.pulse / 14);
-        int d = isqrt_fast((x - 120) * (x - 120) + (y - 174) * (y - 174));
-        if (d <= 6) return pack_rgb(130, 245, 190);
-        if (abs(d - pr) <= 2) return pack_rgb(95, 225, 170);
+        /* Sleek wide breathing LED pill bar (5 segmen halus) — bukan lingkaran "O" */
+        int pulse_w = (int)(sinf(s_time_s * 3.8f) * 6.0f);
+        if (in_round_rect(x, y, 120, 174, 30 + pulse_w, 4, 4)) {
+            float shimmer = 0.5f + 0.5f * sinf(s_time_s * 5.0f - (float)(x - 90) * 0.09f);
+            rgb_t c = lerp_c((rgb_t){75, 210, 165}, (rgb_t){155, 255, 215}, (int)(shimmer * 255.0f));
+            return pack_c(c);
+        }
+        if (in_round_rect(x, y, 120, 174, 34 + pulse_w, 7, 7)) {
+            return pack_c(add_c(bg, (rgb_t){105, 235, 185}, 55));
+        }
     } else if (s_emo == EMO_WINK && in_star4(x, y, 206, 56, 9 + (f.pulse / 35))) {
         return pack_rgb(255, 238, 145);
     } else if (s_emo == EMO_SURPRISED) {
         if (in_ellipse(x, y, 120, 170, 9, 11)) return pack_c(eye_c);
+    } else if (s_emo == EMO_SCARED) {
+        /* Tetesan keringat besar yang meluncur pelan di pelipis kanan */
+        int sy = 44 + (f.drop_y % 28);
+        if (in_sweat_drop(x, y, 198, sy, 8)) {
+            return in_ellipse(x, y, 195, sy + 2, 2, 3) ? pack_rgb(225, 250, 255) : pack_rgb(120, 210, 255);
+        }
+        /* Mulut kecil gemetar */
+        if (in_ellipse(x, y, 120 + f.shiver_x, 174, 8, 6)) return pack_c(eye_c);
+    } else if (s_emo == EMO_COLD) {
+        /* Kepingan salju melayang di sekitar wajah */
+        int y1 = 42 + (f.drop_y % 36);
+        int y2 = 60 + ((f.drop_y + 18) % 36);
+        int y3 = 166 + (f.float_y / 2);
+        if (in_snowflake(x, y, 36 + f.shiver_x, y1, 9)) return pack_rgb(225, 248, 255);
+        if (in_snowflake(x, y, 204 - f.shiver_x, y2, 8)) return pack_rgb(195, 238, 255);
+        if (in_snowflake(x, y, 198, y3, 6)) return pack_rgb(215, 245, 255);
     }
 
     return pack_c(bg);
@@ -844,10 +903,12 @@ static void render_frame(void)
 {
     if (!s_panel) return;
     prepare_frame(esp_timer_get_time() / 1000);
+    int buf_idx = 0;
     for (int y0 = 0; y0 < TFT_HEIGHT; y0 += STRIP_H) {
+        uint16_t *strip = s_strip[buf_idx];
         for (int row = 0; row < STRIP_H; row++) {
             int y = y0 + row;
-            uint16_t *line = s_strip + row * TFT_WIDTH;
+            uint16_t *line = strip + row * TFT_WIDTH;
             if (s_mode == MODE_FACE) {
                 for (int x = 0; x < TFT_WIDTH; x++) line[x] = shade_face_pixel(x, y);
             } else if (s_mode == MODE_CLOCK) {
@@ -855,8 +916,20 @@ static void render_frame(void)
             } else {
                 for (int x = 0; x < TFT_WIDTH; x++) line[x] = shade_weather_pixel(x, y);
             }
+            /* Subtle Wi-Fi / Setup indicator dot di pojok kiri atas (hanya saat offline/setup) */
+            if ((!s_wifi_online || s_setup_mode) && y >= 8 && y <= 20) {
+                int dy = y - 14;
+                rgb_t dot_c = s_setup_mode ? (rgb_t){255, 195, 70} : (rgb_t){255, 105, 105};
+                for (int x = 8; x <= 20; x++) {
+                    int dx = x - 14;
+                    if (dx * dx + dy * dy <= 25) {
+                        line[x] = pack_c(dot_c);
+                    }
+                }
+            }
         }
-        esp_lcd_panel_draw_bitmap(s_panel, 0, y0, TFT_WIDTH, y0 + STRIP_H, s_strip);
+        esp_lcd_panel_draw_bitmap(s_panel, 0, y0, TFT_WIDTH, y0 + STRIP_H, strip);
+        buf_idx ^= 1;
     }
     s_dirty = false;
 }
@@ -902,6 +975,16 @@ void display_tft_init(void)
     }
     esp_lcd_panel_reset(s_panel);
     esp_lcd_panel_init(s_panel);
+#if TFT_ROTATION_DEG == 90
+    esp_lcd_panel_swap_xy(s_panel, true);
+    esp_lcd_panel_mirror(s_panel, true, false);
+#elif TFT_ROTATION_DEG == 180
+    esp_lcd_panel_swap_xy(s_panel, false);
+    esp_lcd_panel_mirror(s_panel, true, true);
+#elif TFT_ROTATION_DEG == 270
+    esp_lcd_panel_swap_xy(s_panel, true);
+    esp_lcd_panel_mirror(s_panel, false, true);
+#endif
     esp_lcd_panel_invert_color(s_panel, true);
     esp_lcd_panel_disp_on_off(s_panel, true);
 
@@ -911,11 +994,45 @@ void display_tft_init(void)
     ESP_LOGI(TAG, "ST7789 240x240 kawaii kid-friendly renderer ready");
 }
 
+void display_tft_set_rotation(int deg)
+{
+    if (!s_panel) return;
+    if (deg == 90) {
+        esp_lcd_panel_swap_xy(s_panel, true);
+        esp_lcd_panel_mirror(s_panel, true, false);
+    } else if (deg == 180) {
+        esp_lcd_panel_swap_xy(s_panel, false);
+        esp_lcd_panel_mirror(s_panel, true, true);
+    } else if (deg == 270) {
+        esp_lcd_panel_swap_xy(s_panel, true);
+        esp_lcd_panel_mirror(s_panel, false, true);
+    } else {
+        esp_lcd_panel_swap_xy(s_panel, false);
+        esp_lcd_panel_mirror(s_panel, false, false);
+    }
+    s_dirty = true;
+    ESP_LOGI(TAG, "Display rotation updated to %d deg", deg);
+}
+
 void display_tft_set_emotion(const char *emotion)
 {
+    if (emotion && strcmp(emotion, "sleepy") == 0) {
+        s_sleeping = true;
+        s_dirty = true;
+        return;
+    }
     s_emo = parse_emotion(emotion);
     s_sleeping = false;
     s_dirty = true;
+}
+
+void display_tft_set_wifi_status(bool online, bool setup_mode)
+{
+    if (s_wifi_online != online || s_setup_mode != setup_mode) {
+        s_wifi_online = online;
+        s_setup_mode = setup_mode;
+        s_dirty = true;
+    }
 }
 
 void display_tft_set_mode(const char *mode)

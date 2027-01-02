@@ -16,7 +16,16 @@ static const char *TAG = "motor_v2";
 static int16_t s_cur_left = 0;
 static int16_t s_cur_right = 0;
 static volatile bool s_abort = false;
+static volatile int s_default_speed = NEMO_MOTOR_DEFAULT_SPEED;
 static QueueHandle_t s_motor_q = NULL;
+
+void motor_set_default_speed(int speed)
+{
+    if (speed < 60) speed = 60;
+    if (speed > 255) speed = 255;
+    s_default_speed = speed;
+    ESP_LOGI(TAG, "Default motor speed set to %d", s_default_speed);
+}
 
 typedef struct {
     char action[24];
@@ -119,7 +128,7 @@ void motor_play_action(const char *action, int speed, int duration_ms)
         return;
     }
     s_abort = false;
-    int sp = (speed > 0 && speed <= 255) ? speed : NEMO_MOTOR_DEFAULT_SPEED;
+    int sp = (speed > 0 && speed <= 255) ? speed : s_default_speed;
     int dur = (duration_ms > 0 && duration_ms <= 5000) ? duration_ms : 650;
     ESP_LOGI(TAG, "motor action=%s speed=%d dur=%dms", action, sp, dur);
 

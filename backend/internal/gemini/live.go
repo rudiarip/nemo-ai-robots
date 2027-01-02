@@ -213,10 +213,17 @@ func encodePCM16WAV(pcm []byte, sampleRate int) []byte {
 	return out
 }
 
-func matchesWakePhrase(transcript string) bool {
+func matchesWakePhrase(transcript string, customPhrase string) bool {
 	s := strings.ToLower(strings.TrimSpace(transcript))
 	s = strings.NewReplacer(",", " ", ".", " ", "!", " ", "?", " ", "-", " ", "'", "", "\"", "").Replace(s)
 	s = strings.Join(strings.Fields(s), " ")
+	if custom := strings.ToLower(strings.TrimSpace(customPhrase)); custom != "" {
+		custom = strings.NewReplacer(",", " ", ".", " ", "!", " ", "?", " ", "-", " ", "'", "", "\"", "").Replace(custom)
+		custom = strings.Join(strings.Fields(custom), " ")
+		if custom != "" && strings.Contains(s, custom) {
+			return true
+		}
+	}
 	for _, p := range []string{
 		"halo nemo", "hai nemo", "hallo nemo", "hey nemo", "hello nemo",
 		"halo nimo", "hai nimo", "hallo nimo", "hey nimo", "hello nimo",
@@ -232,6 +239,11 @@ func matchesWakePhrase(transcript string) bool {
 // VerifyWakeWord transcribes a short PCM16 mono standby clip via Gemini REST API
 // and reports whether the speaker said "Halo Nemo" or "Hai Nemo".
 func (c *LiveClient) VerifyWakeWord(ctx context.Context, pcm []byte, sampleRate int) (WakeCheckResult, error) {
+	return c.VerifyWakeWordWithPhrase(ctx, pcm, sampleRate, "")
+}
+
+// VerifyWakeWordWithPhrase allows an optional per-device wake phrase in addition to default Nemo phrases.
+func (c *LiveClient) VerifyWakeWordWithPhrase(ctx context.Context, pcm []byte, sampleRate int, customPhrase string) (WakeCheckResult, error) {
 	if !c.Enabled() {
 		return WakeCheckResult{}, fmt.Errorf("GEMINI_API_KEY not configured")
 	}
@@ -240,9 +252,13 @@ func (c *LiveClient) VerifyWakeWord(ctx context.Context, pcm []byte, sampleRate 
 	}
 	wav := encodePCM16WAV(pcm, sampleRate)
 	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent", c.textModel())
+	extraPhrase := ""
+	if cp := strings.TrimSpace(customPhrase); cp != "" {
+		extraPhrase = fmt.Sprintf(", atau '%s'", strings.ToLower(cp))
+	}
 	prompt := "Transkripsikan klip audio pendek Bahasa Indonesia ini secara persis. " +
 		`Balas HANYA JSON tanpa markdown: {"transcript":"...","wake":true|false}. ` +
-		"Set wake=true HANYA jika pembicara menyapa Nemo dengan 'halo nemo', 'hai nemo', 'hallo nemo', 'hey nemo', atau 'hello nemo'. " +
+		"Set wake=true HANYA jika pembicara menyapa robot dengan 'halo nemo', 'hai nemo', 'hallo nemo', 'hey nemo', 'hello nemo'" + extraPhrase + ". " +
 		"Jika hanya noise, diam, atau ucapan lain, set wake=false."
 
 	payload := map[string]any{
@@ -320,10 +336,7 @@ func (c *LiveClient) VerifyWakeWord(ctx context.Context, pcm []byte, sampleRate 
 	}
 	res.Transcript = strings.TrimSpace(res.Transcript)
 	// Enforce phrase check locally to avoid false-positive wakes on noise or other speech.
-	res.Wake = res.Wake && matchesWakePhrase(res.Transcript)
-	if !res.Wake && matchesWakePhrase(res.Transcript) {
-		res.Wake = true
-	}
+	res.Wake = matchesWakePhrase(res.Transcript, customPhrase)
 	return res, nil
 }
 

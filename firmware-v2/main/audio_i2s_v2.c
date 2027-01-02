@@ -35,6 +35,15 @@ typedef struct {
 
 static volatile uint32_t s_last_play_tick;
 static volatile bool s_playing;
+static volatile float s_gain = 1.0f;
+
+void audio_v2_set_gain(float gain)
+{
+    if (gain < 0.2f) gain = 0.2f;
+    if (gain > 2.0f) gain = 2.0f;
+    s_gain = gain;
+    ESP_LOGI(TAG, "Speaker gain set to %.2f", s_gain);
+}
 
 static void play_task(void *arg)
 {
@@ -83,7 +92,10 @@ static void play_task(void *arg)
         int samples = (int)(msg.len / sizeof(int16_t));
         if (samples > (PLAY_SLOT_BYTES / 2)) samples = PLAY_SLOT_BYTES / 2;
         for (int i = 0; i < samples; i++) {
-            tx32[i] = ((int32_t)pcm16[i]) << 16;
+            float v = (float)pcm16[i] * s_gain;
+            if (v > 32767.0f) v = 32767.0f;
+            else if (v < -32768.0f) v = -32768.0f;
+            tx32[i] = ((int32_t)(int16_t)v) << 16;
         }
         esp_err_t werr = i2s_channel_write(s_tx, tx32, (size_t)samples * sizeof(int32_t), &written, pdMS_TO_TICKS(500));
         static bool s_logged_first_tx = false;
@@ -257,6 +269,90 @@ void audio_v2_play_pcm(const uint8_t *data, size_t len)
         data += chunk;
         len -= chunk;
     }
+}
+
+static void sfx_append_sweep(float f_start, float f_end, int dur_ms, float amp, float am_hz, float am_depth)
+{
+    static int16_t buf[640]; /* 40 ms @ 16 kHz */
+    const int sr = NEMO_MIC_RATE_HZ;
+    const int total = (sr * dur_ms) / 1000;
+    const int fade = (total < 160) ? (total / 4) : 120;
+    float phase = 0.0f;
+    for (int pos = 0; pos < total; pos += 640) {
+        int n = total - pos;
+        if (n > 640) n = 640;
+        for (int i = 0; i < n; i++) {
+            int idx = pos + i;
+            float t = (float)idx / (float)(total > 1 ? total - 1 : 1);
+            float f = f_start + (f_end - f_start) * t;
+            phase += 2.0f * 3.14159265f * f / (float)sr;
+            float env = 1.0f;
+            if (idx < fade) env = (float)idx / (float)(fade > 0 ? fade : 1);
+            else if (idx > total - fade) env = (float)(total - idx) / (float)(fade > 0 ? fade : 1);
+            float am = 1.0f;
+            if (am_hz > 0.0f) {
+                am = (1.0f - am_depth) + am_depth * (0.5f + 0.5f * sinf(2.0f * 3.14159265f * am_hz * (float)idx / (float)sr));
+            }
+            float sample = sinf(phase) * amp * env * am;
+            if (sample > 30000.0f) sample = 30000.0f;
+            if (sample < -30000.0f) sample = -30000.0f;
+            buf[i] = (int16_t)sample;
+        }
+        audio_v2_play_pcm((const uint8_t *)buf, (size_t)n * sizeof(int16_t));
+    }
+}
+
+static void sfx_append_silence(int dur_ms)
+{
+    static const int16_t zeros[320] = {0}; /* 20 ms */
+    int rem = (NEMO_MIC_RATE_HZ * dur_ms) / 1000;
+    while (rem > 0) {
+        int n = rem > 320 ? 320 : rem;
+        audio_v2_play_pcm((const uint8_t *)zeros, (size_t)n * sizeof(int16_t));
+        rem -= n;
+    }
+}
+
+void audio_v2_play_sfx(nemo_sfx_t sfx)
+{
+#if AUDIO_SPEAKER_TEST_MODE
+    (void)sfx;
+    return;
+#else
+    if (!s_ok || audio_v2_playback_active()) return;
+    switch (sfx) {
+    case SFX_WAKE:
+        /* Ceria naik: bip-biiip! */
+        sfx_append_sweep(520.0f, 780.0f, 80, 14000.0f, 0.0f, 0.0f);
+        sfx_append_silence(20);
+        sfx_append_sweep(780.0f, 1240.0f, 120, 16000.0f, 0.0f, 0.0f);
+        break;
+    case SFX_PURR:
+        /* Dengkuran hangat saat dielus */
+        sfx_append_sweep(170.0f, 210.0f, 180, 11000.0f, 28.0f, 0.65f);
+        sfx_append_silence(30);
+        sfx_append_sweep(190.0f, 150.0f, 180, 10000.0f, 26.0f, 0.65f);
+        break;
+    case SFX_CHUCKLE:
+        /* Tawa kecil: hi-hi-hi! */
+        sfx_append_sweep(460.0f, 680.0f, 70, 14500.0f, 0.0f, 0.0f);
+        sfx_append_silence(25);
+        sfx_append_sweep(540.0f, 780.0f, 70, 15000.0f, 0.0f, 0.0f);
+        sfx_append_silence(25);
+        sfx_append_sweep(640.0f, 920.0f, 85, 15500.0f, 0.0f, 0.0f);
+        break;
+    case SFX_SLEEP:
+        /* Nada turun lembut saat mulai tidur */
+        sfx_append_sweep(580.0f, 380.0f, 160, 11000.0f, 0.0f, 0.0f);
+        sfx_append_silence(35);
+        sfx_append_sweep(380.0f, 220.0f, 260, 9500.0f, 0.0f, 0.0f);
+        break;
+    case SFX_BLIP:
+    default:
+        sfx_append_sweep(680.0f, 880.0f, 55, 11500.0f, 0.0f, 0.0f);
+        break;
+    }
+#endif
 }
 
 int audio_v2_read_mic(int16_t *buf, int max_samples)

@@ -854,6 +854,37 @@ func (s *LiveSession) SendAudioStreamEnd() error {
 	return err
 }
 
+// SendText sends a short user text turn to Gemini Live and marks the turn complete
+// so the model replies immediately (e.g. brief greeting after wake word).
+func (s *LiveSession) SendText(text string) error {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil
+	}
+	select {
+	case <-s.done:
+		return errors.New("session closed")
+	default:
+	}
+	err := s.writeJSONDeadline(map[string]any{
+		"clientContent": map[string]any{
+			"turns": []map[string]any{
+				{
+					"role": "user",
+					"parts": []map[string]any{
+						{"text": text},
+					},
+				},
+			},
+			"turnComplete": true,
+		},
+	}, 2000*time.Millisecond)
+	if err != nil {
+		s.abortWithErr(fmt.Errorf("send text: %w", err))
+	}
+	return err
+}
+
 // Close ends the session (idempotent).
 func (s *LiveSession) Close() {
 	s.once.Do(func() {

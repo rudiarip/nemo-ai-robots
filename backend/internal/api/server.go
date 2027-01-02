@@ -41,6 +41,7 @@ func (s *Server) routes() {
 
         s.Mux.HandleFunc("GET /api/devices", s.requireAuth(s.handleListDevices))
         s.Mux.HandleFunc("POST /api/devices", s.requireAuth(s.handleCreateDevice))
+        s.Mux.HandleFunc("PATCH /api/devices/{id}", s.requireAuth(s.handleUpdateDevice))
         s.Mux.HandleFunc("DELETE /api/devices/{id}", s.requireAuth(s.handleDeleteDevice))
         s.Mux.HandleFunc("POST /api/devices/{id}/command", s.requireAuth(s.handleDeviceCommand))
 
@@ -62,7 +63,7 @@ func (s *Server) withCORS(next http.Handler) http.Handler {
                 w.Header().Set("Access-Control-Allow-Origin", origin)
                 w.Header().Set("Access-Control-Allow-Credentials", "true")
                 w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-                w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
+                w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
                 if r.Method == http.MethodOptions {
                         w.WriteHeader(http.StatusNoContent)
                         return
@@ -185,6 +186,27 @@ func (s *Server) handleCreateDevice(w http.ResponseWriter, r *http.Request) {
                 return
         }
         writeJSON(w, http.StatusCreated, d)
+}
+
+func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
+        id := r.PathValue("id")
+        var body struct {
+                DeviceType   string                 `json:"device_type"`
+                Capabilities *db.DeviceCapabilities `json:"capabilities"`
+                Config       *db.DeviceConfig       `json:"config"`
+        }
+        if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+                writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+                return
+        }
+        d, err := s.Store.UpdateDeviceOptions(id, body.DeviceType, body.Capabilities, body.Config)
+        if err != nil {
+                writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+                return
+        }
+        s.Hub.UpdateDeviceCapabilities(d.ID, d.EffectiveDeviceType(), d.EffectiveCapabilities())
+        s.Hub.UpdateDeviceConfig(d.ID, d.EffectiveConfig())
+        writeJSON(w, http.StatusOK, d)
 }
 
 func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {

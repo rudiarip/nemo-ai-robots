@@ -12,6 +12,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "motor_controller.h"
+#include "nemo_portal.h"
+#include "nemo_store.h"
 #include "nemo_v2_config.h"
 #include "nvs_flash.h"
 #include "touch_v2.h"
@@ -33,6 +35,14 @@ static volatile int64_t s_last_activity_ms = 0;
 static int64_t s_next_idle_move_ms = 0;
 static int64_t s_temp_emo_until_ms = 0;
 static int64_t s_weather_entered_ms = 0;
+static int s_boot_stage = 0;
+static int64_t s_boot_t0_ms = 0;
+
+/* Runtime config (di-override dari server/FE via auth_ok & device_config) */
+static volatile int s_wake_vad_rms = NEMO_WAKE_VAD_RMS;
+static volatile int64_t s_sleep_timeout_ms = NEMO_SLEEP_TIMEOUT_MS;
+static volatile int64_t s_idle_min_ms = NEMO_IDLE_RANDOM_MIN_MS;
+static volatile int64_t s_idle_max_ms = NEMO_IDLE_RANDOM_MAX_MS;
 
 static int64_t now_ms(void)
 {
@@ -41,8 +51,11 @@ static int64_t now_ms(void)
 
 static void schedule_next_idle_move(int64_t now)
 {
-    uint32_t span = NEMO_IDLE_RANDOM_MAX_MS - NEMO_IDLE_RANDOM_MIN_MS;
-    s_next_idle_move_ms = now + NEMO_IDLE_RANDOM_MIN_MS + (esp_random() % span);
+    int64_t min_ms = s_idle_min_ms;
+    int64_t max_ms = s_idle_max_ms;
+    if (max_ms <= min_ms) max_ms = min_ms + 5000;
+    uint32_t span = (uint32_t)(max_ms - min_ms);
+    s_next_idle_move_ms = now + min_ms + (esp_random() % span);
 }
 
 static void cycle_display_mode(void)
@@ -50,6 +63,7 @@ static void cycle_display_mode(void)
     s_display_mode = (s_display_mode + 1) % 3;
     const char *modes[3] = {"face", "clock", "weather"};
     display_tft_set_mode(modes[s_display_mode]);
+    audio_v2_play_sfx(SFX_BLIP);
     if (s_display_mode == 2) {
         s_weather_entered_ms = now_ms();
         /* Otomatis refresh cuaca (aman jika BE offline: tetap pakai latest / tampil MENUNGGU) */
@@ -62,6 +76,7 @@ static void play_pet_reaction(int64_t now)
     s_display_mode = 0;
     display_tft_set_mode("face");
     display_tft_set_sleeping(false);
+    audio_v2_play_sfx(SFX_PURR);
     uint32_t pick = esp_random() % 3;
     if (pick == 0) {
         display_tft_set_emotion("love");
@@ -147,6 +162,70 @@ static void on_ws_session_end(const char *mode)
 static void on_ws_weather(float temp_c, const char *desc, float wind_kmh)
 {
     display_tft_set_weather(temp_c, desc, wind_kmh);
+}
+
+static void on_ws_config(const ws_device_config_t *cfg, bool from_auth)
+{
+    if (!cfg) return;
+    if (cfg->vad_threshold_rms >= 300 && cfg->vad_threshold_rms <= 8000) {
+        s_wake_vad_rms = cfg->vad_threshold_rms;
+    }
+    if (cfg->sleep_timeout_sec >= 30 && cfg->sleep_timeout_sec <= 3600) {
+        s_sleep_timeout_ms = (int64_t)cfg->sleep_timeout_sec * 1000;
+    }
+    if (cfg->idle_min_sec >= 10 && cfg->idle_min_sec <= 600) {
+        s_idle_min_ms = (int64_t)cfg->idle_min_sec * 1000;
+    }
+    if (cfg->idle_max_sec >= cfg->idle_min_sec && cfg->idle_max_sec <= 900) {
+        s_idle_max_ms = (int64_t)cfg->idle_max_sec * 1000;
+    }
+    if (cfg->speaker_gain >= 0.2f && cfg->speaker_gain <= 2.0f) {
+        audio_v2_set_gain(cfg->speaker_gain);
+    }
+    if (cfg->motor_speed >= 60 && cfg->motor_speed <= 255) {
+        motor_set_default_speed(cfg->motor_speed);
+    }
+    if (cfg->display_rotation == 0 || cfg->display_rotation == 90 ||
+        cfg->display_rotation == 180 || cfg->display_rotation == 270) {
+        display_tft_set_rotation(cfg->display_rotation);
+    }
+    if (from_auth && s_state == ROBOT_IDLE_AWAKE && cfg->boot_mode[0] != '\0') {
+        if (strcmp(cfg->boot_mode, "clock") == 0) {
+            s_display_mode = 1;
+            display_tft_set_mode("clock");
+        } else if (strcmp(cfg->boot_mode, "weather") == 0) {
+            s_display_mode = 2;
+            s_weather_entered_ms = now_ms();
+            display_tft_set_mode("weather");
+            ws_v2_send_weather_request();
+        } else {
+            s_display_mode = 0;
+            display_tft_set_mode("face");
+        }
+    }
+    schedule_next_idle_move(now_ms());
+    nemo_rt_cfg_t rt;
+    nemo_store_load_rt(&rt);
+    rt.vad_threshold_rms = s_wake_vad_rms;
+    rt.sleep_timeout_sec = (int)(s_sleep_timeout_ms / 1000);
+    rt.idle_min_sec = (int)(s_idle_min_ms / 1000);
+    rt.idle_max_sec = (int)(s_idle_max_ms / 1000);
+    if (cfg->speaker_gain >= 0.2f && cfg->speaker_gain <= 2.0f) rt.speaker_gain = cfg->speaker_gain;
+    if (cfg->motor_speed >= 60 && cfg->motor_speed <= 255) rt.motor_speed = cfg->motor_speed;
+    if (cfg->display_rotation == 0 || cfg->display_rotation == 90 ||
+        cfg->display_rotation == 180 || cfg->display_rotation == 270) {
+        rt.display_rotation = cfg->display_rotation;
+    }
+    if (cfg->boot_mode[0] != '\0') {
+        strncpy(rt.boot_mode, cfg->boot_mode, sizeof(rt.boot_mode) - 1);
+    }
+    nemo_store_save_rt(&rt);
+    ESP_LOGI(TAG, "Applied & cached device config (auth=%d): vad=%d sleep=%llds idle=%lld-%llds gain=%.2f motor=%d rot=%d boot=%s",
+             (int)from_auth, s_wake_vad_rms,
+             (long long)(s_sleep_timeout_ms / 1000),
+             (long long)(s_idle_min_ms / 1000),
+             (long long)(s_idle_max_ms / 1000),
+             cfg->speaker_gain, cfg->motor_speed, cfg->display_rotation, cfg->boot_mode);
 }
 
 #define WAKE_RING_SAMPLES (NEMO_MIC_RATE_HZ * 2) /* 2.0 s @ 16 kHz = 64 KB */
@@ -240,7 +319,7 @@ static void mic_task(void *arg)
         int rms = (int)sqrt((double)sum_sq / (double)n);
         int64_t now = now_ms();
 
-        if (rms >= NEMO_WAKE_VAD_RMS) {
+        if (rms >= s_wake_vad_rms) {
             if (!vad_in_speech && now >= wake_cooldown_until_ms) {
                 vad_in_speech = true;
                 vad_start_ms = now;
@@ -272,10 +351,20 @@ void app_main(void)
     ESP_ERROR_CHECK(nvs_flash_init());
     ESP_LOGI(TAG, "Starting Nemo v2.0 (Wheeled AI Desk Robot)...");
 
+    nemo_rt_cfg_t rt;
+    nemo_store_load_rt(&rt);
+    s_wake_vad_rms = rt.vad_threshold_rms;
+    s_sleep_timeout_ms = (int64_t)rt.sleep_timeout_sec * 1000;
+    s_idle_min_ms = (int64_t)rt.idle_min_sec * 1000;
+    s_idle_max_ms = (int64_t)rt.idle_max_sec * 1000;
+
     motor_init();
+    motor_set_default_speed(rt.motor_speed);
     display_tft_init();
+    display_tft_set_rotation(rt.display_rotation);
     touch_v2_init();
     audio_v2_init();
+    audio_v2_set_gain(rt.speaker_gain);
 
     ws_v2_callbacks_t cbs = {
         .on_emotion = on_ws_emotion,
@@ -284,6 +373,7 @@ void app_main(void)
         .on_motor = on_ws_motor,
         .on_session_end = on_ws_session_end,
         .on_weather = on_ws_weather,
+        .on_config = on_ws_config,
     };
     ws_v2_init(&cbs);
     xTaskCreate(mic_task, "mic_v2", 8192, NULL, 5, NULL);
@@ -291,14 +381,41 @@ void app_main(void)
     int64_t t0 = now_ms();
     s_last_activity_ms = t0;
     schedule_next_idle_move(t0);
-    display_tft_set_emotion("happy");
-    motor_enqueue_action("greeting_roll", 0, 0);
+    s_boot_stage = 1;
+    s_boot_t0_ms = t0;
+    display_tft_set_mode("face");
+    display_tft_set_sleeping(true); /* opening: mulai merem -> melek kaget -> wink -> happy */
 
     const char *idle_actions[] = {"look_around", "wiggle", "nod_yes", "curious_peek", "sleepy_sway"};
+    const char *idle_emos[] = {"happy", "wink", "suspicious", "surprised", "bored"};
 
     while (1) {
         touch_evt_t evt = touch_v2_poll();
         int64_t now = now_ms();
+
+        /* Animasi opening ~2 detik (non-blocking, batal otomatis kalau disentuh atau bicara) */
+        if (s_boot_stage > 0) {
+            if (evt != TOUCH_EVT_NONE || s_state != ROBOT_IDLE_AWAKE) {
+                s_boot_stage = 0;
+            } else {
+                int64_t dt = now - s_boot_t0_ms;
+                if (s_boot_stage == 1 && dt >= 550) {
+                    s_boot_stage = 2;
+                    display_tft_set_sleeping(false);
+                    display_tft_set_emotion("surprised");
+                    audio_v2_play_sfx(SFX_WAKE);
+                    motor_enqueue_action("greeting_roll", 0, 0);
+                } else if (s_boot_stage == 2 && dt >= 1100) {
+                    s_boot_stage = 3;
+                    display_tft_set_emotion("wink");
+                    motor_enqueue_action("wiggle", 150, 0);
+                } else if (s_boot_stage == 3 && dt >= 1750) {
+                    s_boot_stage = 0;
+                    display_tft_set_emotion("happy");
+                    ESP_LOGI(TAG, "Boot opening animation done");
+                }
+            }
+        }
 
         if (evt == TOUCH_EVT_SINGLE_TAP || evt == TOUCH_EVT_DOUBLE_TAP) {
             s_last_activity_ms = now;
@@ -308,6 +425,7 @@ void app_main(void)
                 display_tft_set_sleeping(false);
                 display_tft_set_mode("face");
                 display_tft_set_emotion("surprised");
+                audio_v2_play_sfx(SFX_WAKE);
                 motor_enqueue_action("greeting_roll", 0, 0);
                 s_temp_emo_until_ms = now + 2200;
                 schedule_next_idle_move(now);
@@ -334,6 +452,7 @@ void app_main(void)
                 display_tft_set_mode("face");
                 display_tft_set_sleeping(false);
                 display_tft_set_emotion("laugh");
+                audio_v2_play_sfx(SFX_CHUCKLE);
                 motor_enqueue_action("happy_dance", 0, 0);
                 s_temp_emo_until_ms = now + 3500;
                 schedule_next_idle_move(now);
@@ -348,6 +467,7 @@ void app_main(void)
             s_temp_emo_until_ms = 0;
             motor_stop();
             display_tft_set_sleeping(true);
+            audio_v2_play_sfx(SFX_SLEEP);
             ESP_LOGI(TAG, "Forced SLEEPING via 4s touch hold");
         }
 
@@ -364,18 +484,26 @@ void app_main(void)
                 s_temp_emo_until_ms = 0;
                 display_tft_set_emotion("happy");
             }
-            if ((now - s_last_activity_ms) >= NEMO_SLEEP_TIMEOUT_MS) {
+            if ((now - s_last_activity_ms) >= s_sleep_timeout_ms) {
                 s_state = ROBOT_SLEEPING;
                 motor_stop();
                 display_tft_set_sleeping(true);
+                audio_v2_play_sfx(SFX_SLEEP);
                 ESP_LOGI(TAG, "Auto SLEEPING (idle timeout)");
             } else if (now >= s_next_idle_move_ms) {
-                const char *act = idle_actions[esp_random() % 5];
+                uint32_t idx = esp_random() % 5;
+                const char *act = idle_actions[idx];
                 motor_enqueue_action(act, 145, 0);
+                if (s_display_mode == 0 && s_temp_emo_until_ms == 0) {
+                    display_tft_set_emotion(idle_emos[idx]);
+                    s_temp_emo_until_ms = now + 2600;
+                }
+                ESP_LOGI(TAG, "Idle autonomy: %s (emo=%s)", act, idle_emos[idx]);
                 schedule_next_idle_move(now);
             }
         }
 
+        display_tft_set_wifi_status(ws_v2_connected(), nemo_portal_active());
         display_tft_tick();
         vTaskDelay(pdMS_TO_TICKS(20));
     }

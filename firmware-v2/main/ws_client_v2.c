@@ -16,6 +16,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "nemo_portal.h"
+#include "nemo_store.h"
 #include "nemo_v2_config.h"
 
 #define WS_HEARTBEAT_INTERVAL_MS 25000 /* Backend read deadline = 90s */
@@ -28,6 +30,9 @@ static volatile bool s_sntp_started = false;
 static volatile bool s_connected = false;
 static volatile bool s_authed = false;
 static volatile bool s_audio_busy = false;
+static bool s_got_ip_once = false;
+static int s_wifi_retries = 0;
+static nemo_net_cfg_t s_net_cfg;
 static ws_v2_callbacks_t s_cbs;
 
 static void start_sntp_wib(void)
@@ -68,6 +73,33 @@ static void heartbeat_task(void *arg)
     }
 }
 
+static void dispatch_config_obj(const cJSON *cfg_obj, bool from_auth)
+{
+    if (!cJSON_IsObject(cfg_obj) || !s_cbs.on_config) return;
+    ws_device_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    const cJSON *v;
+    v = cJSON_GetObjectItem(cfg_obj, "vad_threshold_rms");
+    if (cJSON_IsNumber(v)) cfg.vad_threshold_rms = v->valueint;
+    v = cJSON_GetObjectItem(cfg_obj, "sleep_timeout_sec");
+    if (cJSON_IsNumber(v)) cfg.sleep_timeout_sec = v->valueint;
+    v = cJSON_GetObjectItem(cfg_obj, "idle_min_sec");
+    if (cJSON_IsNumber(v)) cfg.idle_min_sec = v->valueint;
+    v = cJSON_GetObjectItem(cfg_obj, "idle_max_sec");
+    if (cJSON_IsNumber(v)) cfg.idle_max_sec = v->valueint;
+    v = cJSON_GetObjectItem(cfg_obj, "speaker_gain");
+    if (cJSON_IsNumber(v)) cfg.speaker_gain = (float)v->valuedouble;
+    v = cJSON_GetObjectItem(cfg_obj, "motor_speed");
+    if (cJSON_IsNumber(v)) cfg.motor_speed = v->valueint;
+    v = cJSON_GetObjectItem(cfg_obj, "display_rotation");
+    if (cJSON_IsNumber(v)) cfg.display_rotation = v->valueint;
+    v = cJSON_GetObjectItem(cfg_obj, "boot_mode");
+    if (cJSON_IsString(v) && v->valuestring) {
+        strncpy(cfg.boot_mode, v->valuestring, sizeof(cfg.boot_mode) - 1);
+    }
+    s_cbs.on_config(&cfg, from_auth);
+}
+
 static void handle_text_msg(const char *data, int len)
 {
     cJSON *root = cJSON_ParseWithLength(data, len);
@@ -82,7 +114,10 @@ static void handle_text_msg(const char *data, int len)
     if (strcmp(typ, "auth_ok") == 0) {
         s_authed = true;
         ESP_LOGI(TAG, "Authenticated with backend (v2)");
+        dispatch_config_obj(cJSON_GetObjectItem(root, "config"), true);
         send_json_str("{\"type\":\"heartbeat\"}");
+    } else if (strcmp(typ, "device_config") == 0) {
+        dispatch_config_obj(cJSON_GetObjectItem(root, "config"), false);
     } else if (strcmp(typ, "heartbeat_ack") == 0) {
         /* Alive */
     } else if (strcmp(typ, "set_emotion") == 0) {
@@ -140,8 +175,8 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
     case WEBSOCKET_EVENT_CONNECTED: {
         s_connected = true;
         s_authed = false;
-        char auth_buf[160];
-        snprintf(auth_buf, sizeof(auth_buf), "{\"type\":\"auth\",\"token\":\"%s\"}", NEMO_DEVICE_TOKEN);
+        char auth_buf[192];
+        snprintf(auth_buf, sizeof(auth_buf), "{\"type\":\"auth\",\"token\":\"%s\"}", s_net_cfg.device_token);
         send_json_str(auth_buf);
         ESP_LOGI(TAG, "WS connected, auth sent");
         break;
@@ -174,9 +209,18 @@ static void net_event_handler(void *arg, esp_event_base_t base, int32_t id, void
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         s_connected = false;
         s_authed = false;
+        if (!s_got_ip_once) {
+            s_wifi_retries++;
+            if (s_wifi_retries >= 5 && !nemo_portal_active()) {
+                ESP_LOGW(TAG, "Wi-Fi failed %d times -> starting SoftAP provisioning portal", s_wifi_retries);
+                nemo_portal_start();
+            }
+        }
         ESP_LOGW(TAG, "Wi-Fi disconnected, reconnecting...");
         esp_wifi_connect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        s_got_ip_once = true;
+        s_wifi_retries = 0;
         start_sntp_wib();
         if (s_client && !s_ws_started) {
             s_ws_started = true;
@@ -198,8 +242,8 @@ static void wifi_init_sta(void)
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
     wifi_config_t wifi_cfg = {0};
-    strncpy((char *)wifi_cfg.sta.ssid, NEMO_WIFI_SSID, sizeof(wifi_cfg.sta.ssid) - 1);
-    strncpy((char *)wifi_cfg.sta.password, NEMO_WIFI_PASS, sizeof(wifi_cfg.sta.password) - 1);
+    strncpy((char *)wifi_cfg.sta.ssid, s_net_cfg.wifi_ssid, sizeof(wifi_cfg.sta.ssid) - 1);
+    strncpy((char *)wifi_cfg.sta.password, s_net_cfg.wifi_pass, sizeof(wifi_cfg.sta.password) - 1);
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
     ESP_ERROR_CHECK(esp_wifi_start());
@@ -207,7 +251,7 @@ static void wifi_init_sta(void)
     ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW20)); /* 20 MHz lebih stabil di sinyal lemah */
     esp_wifi_set_max_tx_power(80); /* 20 dBm max TX power */
     ESP_ERROR_CHECK(esp_wifi_connect());
-    ESP_LOGI(TAG, "Wi-Fi connecting to %s (PS_NONE, HT20, TX=20dBm)...", NEMO_WIFI_SSID);
+    ESP_LOGI(TAG, "Wi-Fi connecting to %s (PS_NONE, HT20, TX=20dBm)...", s_net_cfg.wifi_ssid);
 }
 
 void ws_v2_init(const ws_v2_callbacks_t *cbs)
@@ -216,9 +260,10 @@ void ws_v2_init(const ws_v2_callbacks_t *cbs)
     if (!s_send_mu) {
         s_send_mu = xSemaphoreCreateMutex();
     }
+    nemo_store_load_net(&s_net_cfg);
 
     esp_websocket_client_config_t ws_cfg = {
-        .uri = NEMO_SERVER_URL,
+        .uri = s_net_cfg.server_url,
         .buffer_size = 16384,
         .task_stack = 8192,
         .reconnect_timeout_ms = 5000,

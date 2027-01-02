@@ -489,6 +489,7 @@ type deviceConn struct {
 	id         string
 	deviceType string
 	caps       db.DeviceCapabilities
+	cfg        db.DeviceConfig
 	conn       *websocket.Conn
 	wmu        sync.Mutex // gorilla allows one concurrent writer
 	mu         sync.Mutex // guards vs
@@ -699,6 +700,38 @@ func (h *Hub) SendJSON(deviceID string, v any) error {
 	return d.writeJSON(v)
 }
 
+func (h *Hub) UpdateDeviceCapabilities(deviceID, deviceType string, caps db.DeviceCapabilities) {
+	h.mu.Lock()
+	d := h.online[deviceID]
+	if d != nil {
+		d.deviceType = deviceType
+		d.caps = caps
+	}
+	h.mu.Unlock()
+	if d != nil {
+		log.Printf("device %s config updated live: type=%s motors=%v imu=%v display=%s",
+			deviceID, deviceType, caps.Motors, caps.IMU, caps.Display)
+	}
+}
+
+func (h *Hub) UpdateDeviceConfig(deviceID string, cfg db.DeviceConfig) {
+	h.mu.Lock()
+	d := h.online[deviceID]
+	if d != nil {
+		d.cfg = cfg
+	}
+	h.mu.Unlock()
+	if d != nil {
+		_ = d.writeJSON(map[string]any{
+			"type":   "device_config",
+			"config": cfg,
+		})
+		log.Printf("device %s runtime config pushed: vad=%d sleep=%ds idle=%d-%ds gain=%.2f motor=%d rot=%d boot=%s wake=%q",
+			deviceID, cfg.VADThresholdRMS, cfg.SleepTimeoutSec, cfg.IdleMinSec, cfg.IdleMaxSec,
+			cfg.SpeakerGain, cfg.MotorSpeed, cfg.DisplayRotation, cfg.BootMode, cfg.WakePhrase)
+	}
+}
+
 var errOffline = &offlineError{}
 
 type offlineError struct{}
@@ -731,11 +764,13 @@ func (h *Hub) HandleDevice(w http.ResponseWriter, r *http.Request) {
 	d.id = device.ID
 	d.deviceType = device.EffectiveDeviceType()
 	d.caps = device.EffectiveCapabilities()
+	d.cfg = device.EffectiveConfig()
 	_ = d.writeJSON(map[string]any{
 		"type":         "auth_ok",
 		"device_id":    device.ID,
 		"device_type":  d.deviceType,
 		"capabilities": d.caps,
+		"config":       d.cfg,
 	})
 
 	h.mu.Lock()
@@ -896,7 +931,11 @@ func (h *Hub) verifyWakeAndStart(d *deviceConn, clip []byte, sampleRate int, rms
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
-	res, err := h.gemini.VerifyWakeWord(ctx, clip, sampleRate)
+	wakePhrase := ""
+	h.mu.RLock()
+	wakePhrase = d.cfg.WakePhrase
+	h.mu.RUnlock()
+	res, err := h.gemini.VerifyWakeWordWithPhrase(ctx, clip, sampleRate, wakePhrase)
 	if err != nil {
 		log.Printf("device %s wake_verify error rms=%.0f dur=%.0fms bytes=%d: %v", d.id, rms, durMs, len(clip), err)
 		return
@@ -997,14 +1036,22 @@ func (h *Hub) forwardMic(d *deviceConn, vs *voiceSession, pcm []byte) {
 func (h *Hub) voiceLocaleAndMemory(deviceID string) ([]string, string) {
 	var mem []string
 	tz := "Asia/Jakarta"
+	persona := ""
 	if h.store != nil {
 		mem = h.store.GetMemory(deviceID)
 		tz = h.store.GetSetting("timezone", tz)
+		if dev, err := h.store.GetDevice(deviceID); err == nil {
+			cfg := dev.EffectiveConfig()
+			persona = cfg.PersonaPrompt
+		}
 	}
 	locale := gemini.LocalTimeHint(tz)
 	if h.weatherLoc != nil {
 		lat, lon := h.weatherLoc()
 		locale += fmt.Sprintf(" Lokasi cuaca terdaftar sekitar lat %.4f, lon %.4f.", lat, lon)
+	}
+	if persona != "" {
+		locale += " Arahan kepribadian tambahan untuk robot ini: " + persona
 	}
 	return mem, locale
 }
@@ -1319,6 +1366,13 @@ func (h *Hub) startVoice(d *deviceConn) {
 
 	_ = d.writeJSON(map[string]string{"type": "session_start_ack"})
 	_ = d.writeJSON(map[string]string{"type": "voice_state", "state": "listening"})
+
+	// Minta Gemini langsung menyapa balik singkat begitu wake word lolos.
+	go func() {
+		if err := gs.SendText("Pengguna baru saja memanggilmu. Sapa balik sangat singkat dan hangat (2-4 kata, misalnya 'Iya, ada apa?' atau 'Halo, gimana?'), tanpa memanggil tool dulu."); err != nil {
+			log.Printf("voice %s: wake greeting SendText err=%v", d.id, err)
+		}
+	}()
 }
 
 func (d *deviceConn) endVoice() {

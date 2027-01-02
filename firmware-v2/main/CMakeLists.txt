@@ -6,12 +6,15 @@ idf_component_register(
         "touch_v2.c"
         "audio_i2s_v2.c"
         "ws_client_v2.c"
+        "nemo_store.c"
+        "nemo_portal.c"
     INCLUDE_DIRS "."
     REQUIRES
         nvs_flash
         esp_wifi
         esp_event
         esp_netif
+        esp_http_server
         lwip
         esp-tls
         esp_driver_gpio
